@@ -1,0 +1,48 @@
+name: Verify Linux launcher
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: launcher-verification-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    # Release commits publish the same target in linux.yml.
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'release:')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Cache NuGet packages
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', '**/NuGet.Config', '**/Directory.Packages.props', '**/packages.lock.json', '**/global.json') }}
+          restore-keys: nuget-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Publish the Linux executable
+        run: dotnet publish src/Flarial.Launcher -c Release -r linux-x64 --self-contained -p:PublishSingleFile=true -o publish
+
+      - name: Verify publish output
+        run: |
+          test -x publish/Flarial.Launcher
+          cmp version.txt publish/version.txt
+
+      - name: Check the Xodus login environment
+        run: dotnet run --project tests/XodusLoginEnvironment/XodusLoginEnvironment.csproj --configuration Release
