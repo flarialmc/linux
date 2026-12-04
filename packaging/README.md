@@ -9,7 +9,7 @@ Arch/CachyOS (AUR): `yay -S flarial-launcher-bin`. The package only ships a boot
 then self-updates in `~/.local/share/Flarial/Linux/launcher`.
 
 Re-running the installer updates/repairs. Downloads are verified (size, sha256, ECDSA P-256 signature).
-The installer checks curl or wget, tar, gzip, zstd, openssl, python3, bash, script, setsid, stty, xdg-open and xprop. It explains missing tools and asks before installing distro packages. Piped installs read the answer and password from the terminal; without a terminal they print a command and exit. Launcher files stay in your home directory.
+The installer checks curl or wget, tar, gzip, zstd, openssl, python3, bash, script, setsid, stty, xdg-open, xprop and the WebKitGTK 4.1 library used by the Microsoft sign-in window. It explains missing tools and asks before installing distro packages. Piped installs read the answer and password from the terminal; without a terminal they print a command and exit. Launcher files stay in your home directory.
 
 Existing installs also get a setup dialog at startup and before downloads, launches or Microsoft sign-in. It offers package installation through the system password prompt, a copyable command, and Later. Without pkexec it offers Check again after a manual install. Package output is saved to `~/.local/share/Flarial/Linux/logs/dependencies.log`. Immutable systems get manual setup guidance.
 

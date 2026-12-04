@@ -9,7 +9,8 @@ namespace Flarial.Runtime.Linux;
 
 public static class SystemDependencies
 {
-    public sealed record Tool(string Command, string Purpose, string Arch, string Debian, string Fedora, string Suse);
+    /// <summary>A required host tool. Library is set for shared libraries (checked by soname); Command is then only its display name.</summary>
+    public sealed record Tool(string Command, string Purpose, string Arch, string Debian, string Fedora, string Suse, string? Library = null);
     public sealed record Plan(string Manager, string[] Arguments)
     {
         public string Command => "sudo " + Manager + " " + string.Join(' ', Arguments);
@@ -27,11 +28,45 @@ public static class SystemDependencies
         new("zstd", "launcher updates", "zstd", "zstd", "zstd", "zstd"),
         new("openssl", "verifying installer signatures", "openssl", "openssl", "openssl", "openssl"),
         new("xdg-open", "opening sign-in pages and folders", "xdg-utils", "xdg-utils", "xdg-utils", "xdg-utils"),
-        new("xprop", "detecting when the game window closes", "xorg-xprop", "x11-utils", "xprop", "xprop")
+        new("xprop", "detecting when the game window closes", "xorg-xprop", "x11-utils", "xprop", "xprop"),
+        // xodus-cli links WebKitGTK for its sign-in window, so without it neither `login` nor `run` can even start.
+        new("WebKitGTK 4.1", "Microsoft sign-in and game startup", "webkit2gtk-4.1", "libwebkit2gtk-4.1-0", "webkit2gtk4.1", "libwebkit2gtk-4_1-0", "libwebkit2gtk-4.1.so.0")
     ];
 
     public static string LogPath => Path.Combine(Paths.Logs, "dependencies.log");
-    public static List<Tool> Missing(Func<string, bool>? available = null) => Tools.Where(t => !(available ?? ExecutableOnPath)(t.Command)).ToList();
+    public static List<Tool> Missing(Func<string, bool>? available = null) =>
+        Tools.Where(t => !(available is { } a ? a(t.Command) : t.Library is { } l ? LibraryAvailable(l) : ExecutableOnPath(t.Command))).ToList();
+
+    // Default x86_64 library directories of the supported families (Fedora/openSUSE lib64, Debian multiarch, Arch lib).
+    static readonly string[] LibraryDirectories = ["/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu", "/usr/lib", "/lib64", "/lib", "/usr/local/lib64", "/usr/local/lib"];
+
+    /// <summary>Best-effort check that the dynamic loader can find the soname, without loading it into the launcher. Only the loader-cache fallback checks the architecture.</summary>
+    internal static bool LibraryAvailable(string soname, string? libraryPath = null, IEnumerable<string>? directories = null)
+    {
+        var dirs = (libraryPath ?? Environment.GetEnvironmentVariable("LD_LIBRARY_PATH") ?? "").Split(':', StringSplitOptions.RemoveEmptyEntries)
+            .Concat(directories ?? LibraryDirectories);
+        if (dirs.Any(d => File.Exists(Path.Combine(d, soname)))) return true;
+        return directories is null && InLoaderCache(soname);
+    }
+
+    /// <summary>Directories added through ld.so.conf are only known to the loader cache.</summary>
+    static bool InLoaderCache(string soname)
+    {
+        foreach (var ldconfig in new[] { "/sbin/ldconfig", "/usr/sbin/ldconfig", "/usr/bin/ldconfig" })
+        {
+            if (!Executable(ldconfig)) continue;
+            try
+            {
+                using var p = Process.Start(new ProcessStartInfo(ldconfig, "-p") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false })!;
+                _ = p.StandardError.ReadToEndAsync(); // drained so a full pipe cannot block ldconfig
+                var output = p.StandardOutput.ReadToEndAsync();
+                if (!p.WaitForExit(5000)) { try { p.Kill(); } catch { } return false; }
+                return output.Result.Split('\n').Any(l => l.TrimStart().StartsWith(soname + " (", StringComparison.Ordinal) && l.Contains("x86-64", StringComparison.Ordinal));
+            }
+            catch { return false; }
+        }
+        return false;
+    }
 
     static bool Executable(string path)
     {
