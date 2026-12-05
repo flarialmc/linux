@@ -28,7 +28,7 @@ sealed class EngineManager : IEngine
 
     // ponytail: umu-run is hashed on every check (~1 MB); cache if it ever shows in a profile.
     public bool IsProtonReady => File.Exists(Wine) && (Seeded || Revision == PinnedRevision);
-    public bool IsUmuReady => File.Exists(UmuRun) && (Seeded || Download.Sha256Async(UmuRun).GetAwaiter().GetResult() == UmuRunSha);
+    public bool IsUmuReady => File.Exists(UmuRun) && (Seeded || Download.Sha256(UmuRun) == UmuRunSha);
 
     public async Task EnsureProtonAsync(IProgress<double>? progress, CancellationToken ct)
     {

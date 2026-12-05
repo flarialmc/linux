@@ -26,6 +26,13 @@ static class Download
         return Convert.ToHexStringLower(await SHA256.HashDataAsync(s));
     }
 
+    /// <summary>Synchronous hash for property getters that may run on the UI thread (blocking on <see cref="Sha256Async"/> there deadlocks).</summary>
+    public static string Sha256(string path)
+    {
+        using var s = File.OpenRead(path);
+        return Convert.ToHexStringLower(SHA256.HashData(s));
+    }
+
     /// <summary>Downloads to <paramref name="dest"/> (via .part, resuming). progress(done,total).</summary>
     public static async Task FileAsync(string url, string dest, string? sha256, Action<long, long>? progress = null, CancellationToken ct = default)
     {
