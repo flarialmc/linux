@@ -107,11 +107,12 @@ public sealed class AcrylicBlurRenderOperation(
         lease.SkCanvas.ClipRoundRect(roundRect, SKClipOperation.Intersect, true);
 
         using SKShader? backdropShader = SKShader.CreateImage(_backgroundSnapshot, SKShaderTileMode.Clamp, SKShaderTileMode.Clamp, currentInvertedTransform);
-        using SKSurface? blurred = SKSurface.Create(
-            lease.GrContext,
-            false,
-            new SKImageInfo((int)Math.Ceiling(_bounds.Width), (int)Math.Ceiling(_bounds.Height), SKImageInfo.PlatformColorType, SKAlphaType.Premul)
-        );
+        var blurInfo = new SKImageInfo((int)Math.Ceiling(_bounds.Width), (int)Math.Ceiling(_bounds.Height), SKImageInfo.PlatformColorType, SKAlphaType.Premul);
+        // Without a GPU context (Avalonia's software renderer, e.g. when GL is unavailable or llvmpipe is blacklisted)
+        // SKSurface.Create(null, ...) throws on every frame, which leaves the whole window black and unresponsive-looking.
+        using SKSurface? blurred = lease.GrContext is { } grContext
+            ? SKSurface.Create(grContext, false, blurInfo)
+            : SKSurface.Create(blurInfo);
         using (SKImageFilter? filter = SKImageFilter.CreateBlur(blur, blur, SKShaderTileMode.Clamp))
         using (SKPaint blurPaint = new SKPaint { Shader = backdropShader, ImageFilter = filter })
         {
