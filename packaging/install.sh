@@ -107,6 +107,24 @@ need() {
   c=$1; shift
   command -v "$c" >/dev/null 2>&1 || add_missing "$c" "$@"
 }
+have_lib() { # $1 soname; best-effort loader lookup without loading it (only the ldconfig fallback checks the architecture)
+  old_ifs=$IFS; IFS=:
+  for d in ${LD_LIBRARY_PATH:-} /usr/lib64 /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu /usr/lib /lib64 /lib /usr/local/lib64 /usr/local/lib; do
+    if [ -n "$d" ] && [ -e "$d/$1" ]; then IFS=$old_ifs; return 0; fi
+  done
+  IFS=$old_ifs
+  for l in /sbin/ldconfig /usr/sbin/ldconfig /usr/bin/ldconfig; do
+    if [ -x "$l" ]; then
+      "$l" -p 2>/dev/null | grep -F "$1 (" | grep -q x86-64 && return 0
+      return 1
+    fi
+  done
+  return 1
+}
+need_lib() { # $1 soname, $2 display name, then packages as for need
+  l=$1; shift
+  have_lib "$l" || add_missing "$@"
+}
 check_dependencies() {
   missing= packages=
   HAVE_CURL=0; command -v curl >/dev/null 2>&1 && HAVE_CURL=1
@@ -124,6 +142,8 @@ check_dependencies() {
   need stty coreutils coreutils coreutils coreutils
   need xdg-open xdg-utils xdg-utils xdg-utils xdg-utils
   need xprop xorg-xprop x11-utils xprop xprop
+  # xodus-cli (Microsoft sign-in, game startup) links WebKitGTK; KDE and other Qt desktops often lack it
+  need_lib libwebkit2gtk-4.1.so.0 "WebKitGTK 4.1" webkit2gtk-4.1 libwebkit2gtk-4.1-0 webkit2gtk4.1 libwebkit2gtk-4_1-0
 }
 script_pkg=util-linux setsid_pkg=util-linux
 case " ${ids:-} " in

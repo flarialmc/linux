@@ -59,8 +59,15 @@ public partial class SettingsAccountsViewModel : ViewModelBase
     {
         if (!await _main.EnsureDependenciesAsync()) return;
         MicrosoftBusy = true;
-        try { await Service.SignInMicrosoftAsync(default); } catch { }
+        string? failure = null;
+        try
+        {
+            if (!await Service.SignInMicrosoftAsync(default))
+                failure = "Microsoft sign-in didn't finish. If no sign-in window opened, see xodus.log in the launcher's logs folder.";
+        }
+        catch (Exception e) { failure = $"Microsoft sign-in failed: {e.Message}"; }
         await RefreshAsync(); MicrosoftBusy = false;
+        if (failure is { }) _main.NotificationArea.Add(failure);
     }
 
     async Task OnMicrosoftSignOutAsync()
