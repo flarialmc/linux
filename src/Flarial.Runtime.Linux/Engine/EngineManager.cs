@@ -10,9 +10,9 @@ namespace Flarial.Runtime.Linux.Engine;
 sealed class EngineManager : IEngine
 {
     // Pins from BedrockOnLinux (MIT) / umu-launcher.
-    public const string PinnedRevision = "wow64-archs-native20";
-    public const string EngineUrl = "https://github.com/Wyze3306/BedrockOnLinux/releases/download/engine-" + PinnedRevision + "/GDK-Proton-xuser-" + PinnedRevision + ".tar.gz";
-    const string EngineSha = "2f30533b249954438bf6b425631539c8d8036261ce25cffa0d1ea5d30f1d3e27";
+    public const string PinnedRevision = "wow64-archs-native31";
+    public const string EngineUrl = "https://github.com/Wyze3306/BedrockOnLinux/releases/download/files/GDK-Proton-xuser-" + PinnedRevision + ".tar.gz";
+    const string EngineSha = "80852ba9db9e0b4544435a31d47a96f2e66fc435771550e0e392c932f8495d56";
     public const string UmuUrl = "https://github.com/Open-Wine-Components/umu-launcher/releases/download/1.4.3/umu-launcher-1.4.3-zipapp.tar";
     const string UmuSha = "3f8fdc033f547afdb3408ea48ad07194769405148dcfa2b2f945b7fb368a33bb";
     const string UmuRunSha = "577181dbff2eccdaa78b411c0fd1aa7fde574028449c3e0e99f508536a76870e";
@@ -50,7 +50,7 @@ sealed class EngineManager : IEngine
         Directory.Move(inner, Paths.Engine);
         Directory.Delete(tmp, true);
         File.WriteAllText(Paths.EngineRev, PinnedRevision);
-        File.Delete(tar); // ~860 MB; the hash-pinned download is repeated only on reinstall
+        File.Delete(tar);
         progress?.Report(1);
     }
 

@@ -84,7 +84,8 @@ internal sealed class PrefixManager(IEngine engine) : IPrefix
         catch { return false; }
     }
 
-    public bool IsReady => Valid && File.Exists(Marker) && File.ReadAllText(Marker).Trim() == Want;
+    public bool IsReady => engine.IsProtonReady && engine.IsUmuReady && Valid &&
+        File.Exists(Marker) && File.ReadAllText(Marker).Trim() == Want;
 
     // ---- process helpers -------------------------------------------------------------------------------------------
 
@@ -123,6 +124,8 @@ internal sealed class PrefixManager(IEngine engine) : IPrefix
     public async Task EnsureSetupAsync(IProgress<double>? progress, CancellationToken ct)
     {
         Paths.Ensure();
+        await engine.EnsureProtonAsync(null, ct);
+        await engine.EnsureUmuAsync(null, ct);
         PatchEngineXgameruntime();
         if (IsReady) { progress?.Report(1); return; }
         Directory.CreateDirectory(Pfx);
