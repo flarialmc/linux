@@ -18,10 +18,16 @@ internal sealed class PrefixManager(IEngine engine) : IPrefix
     const string GdkDepsUrl = "https://github.com/minecraft-linux/mcpelauncher-gdk-dependencies/releases/download/v0.0.0";
     const string CacertUrl = "https://curl.se/ca/cacert.pem";
     const string WineGdkKey = @"HKEY_LOCAL_MACHINE\Software\Wine\WineGDK";
-    const string XgrSha = "f1d5569ce40ab9b973336a5f3cf2e65b367dc535029d243e3850748b16ceb47e";
-    const int XgrOffset = 0xEB72;
+    // Known builds of the engine's xgameruntime.dll and where their certificate jump is (docs/xgameruntime-cert-patch.md).
+    // The function is the same code in every listed build, only moved, so the jump keeps its bytes and its in-function target.
     static readonly byte[] XgrOrig = [0x0F, 0x84, 0xBB, 0xF6, 0xFF, 0xFF];
     static readonly byte[] XgrPatch = [0x0F, 0x84, 0x1C, 0xFD, 0xFF, 0xFF];
+    static readonly (string Sha, int Offset)[] XgrBuilds =
+    [
+        ("f1d5569ce40ab9b973336a5f3cf2e65b367dc535029d243e3850748b16ceb47e", 0xEB72), // native18, native20
+        ("c10640da818033598d67a5548b124ee810da153c716614f41cd43c10c0c9c344", 0xEB32), // native21, native22
+        ("594ed109e3a4d88c89543564c03daee43d61dcf0d96bc305795fd7ede11ca2bc", 0xEA52), // native31
+    ];
 
     static readonly (string Name, string Sha)[] GdkDeps =
     [
@@ -230,29 +236,40 @@ internal sealed class PrefixManager(IEngine engine) : IPrefix
         target = new FileInfo(target).ResolveLinkTarget(true)?.FullName ?? target;
         if (!File.Exists(target)) return;
         var bytes = File.ReadAllBytes(target);
-        if (bytes.Length >= XgrOffset + XgrPatch.Length && bytes.AsSpan(XgrOffset, XgrPatch.Length).SequenceEqual(XgrPatch))
-        {
-            LaunchLog.Phase("xgameruntime patch: already applied");
-            return;
-        }
         var sha = Convert.ToHexStringLower(SHA256.HashData(bytes));
-        if (sha != XgrSha || bytes.Length < XgrOffset + XgrOrig.Length || !bytes.AsSpan(XgrOffset, XgrOrig.Length).SequenceEqual(XgrOrig))
+        foreach (var (buildSha, offset) in XgrBuilds)
         {
-            LaunchLog.Phase($"xgameruntime patch: unknown hash {sha}");
-            return;
+            if (bytes.Length < offset + XgrOrig.Length) continue;
+            var site = bytes.AsSpan(offset, XgrOrig.Length);
+            if (sha == buildSha && site.SequenceEqual(XgrOrig))
+            {
+                XgrPatch.CopyTo(site);
+                var tmp = target + ".tmp-" + Guid.NewGuid().ToString("N");
+                try
+                {
+                    File.WriteAllBytes(tmp, bytes);
+                    File.Move(tmp, target, true);
+                    LaunchLog.Phase("xgameruntime patch: applied");
+                }
+                finally
+                {
+                    if (File.Exists(tmp)) File.Delete(tmp);
+                }
+                return;
+            }
+            if (site.SequenceEqual(XgrPatch))
+            {
+                // only this build patched by us: the unpatched bytes must hash to the known build
+                var orig = (byte[])bytes.Clone();
+                XgrOrig.CopyTo(orig.AsSpan(offset));
+                if (Convert.ToHexStringLower(SHA256.HashData(orig)) == buildSha)
+                {
+                    LaunchLog.Phase("xgameruntime patch: already applied");
+                    return;
+                }
+            }
         }
-        XgrPatch.CopyTo(bytes.AsSpan(XgrOffset));
-        var tmp = target + ".tmp-" + Guid.NewGuid().ToString("N");
-        try
-        {
-            File.WriteAllBytes(tmp, bytes);
-            File.Move(tmp, target, true);
-            LaunchLog.Phase("xgameruntime patch: applied");
-        }
-        finally
-        {
-            if (File.Exists(tmp)) File.Delete(tmp);
-        }
+        LaunchLog.Phase($"xgameruntime patch: unknown hash {sha}");
     }
 
     async Task ImportRegAsync(string reg, CancellationToken ct, bool quick = false)
