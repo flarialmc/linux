@@ -60,31 +60,40 @@ public sealed partial class MainWindowViewModel : ViewModelBase
     async Task LoginWithDiscordAsync()
     {
         HomeViewModel.LauncherStatus = "Authenticating...";
-        await SettingsViewModel.SettingsGeneralViewModel.LoginAsync();
-        SettingsViewModel.SettingsGeneralViewModel.LoginActive = false;
+        var settings = SettingsViewModel.SettingsGeneralViewModel;
+        try { await settings.LoginAsync(); }
+        catch (Exception)
+        {
+            settings.LoginAvailable = true;
+            NotificationArea.Add("Discord sign-in failed. You can try again in Settings.");
+        }
+        finally { settings.LoginActive = false; }
     }
 
     public async void OnLoaded()
     {
-        Flarial.Runtime.Linux.Update.LauncherUpdater.ForRunningInstall()?.MarkHealthy();
+        var updater = Flarial.Runtime.Linux.Update.LauncherUpdater.ForRunningInstall();
         await EnsureDependenciesAsync();
-        if (!await FlarialLauncher.CanConnectAsync())
-        {
-            await ConnectionFailureDialog._.ShowAsync();
-            Environment.Exit(1);
-            return;
-        }
-
         var loginWithDiscordTask = LoginWithDiscordAsync();
-        VersionRegistry = await VersionRegistry.GetAsync();
-
-        _ = Task.Run(() =>
+        while (true)
         {
-            foreach (var version in VersionRegistry) Dispatcher.UIThread.Post(() =>
+            try
             {
-                SettingsViewModel.SettingsVersionsViewModel.Versions.Add(new(this, version));
-            }, DispatcherPriority.Background);
-        });
+                VersionRegistry = await VersionRegistry.GetAsync();
+                break;
+            }
+            catch (Exception e)
+            {
+                var action = await ShowMessageBoxAsync("Could not load Minecraft versions",
+                    e.Message + "\n\nCheck your connection and try again.", ["Retry", "Exit"]);
+                if (action == "Retry") continue;
+                updater?.MarkHealthy();
+                ((Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime)Application.Current!.ApplicationLifetime!).Shutdown();
+                return;
+            }
+        }
+        foreach (var version in VersionRegistry)
+            SettingsViewModel.SettingsVersionsViewModel.Versions.Add(new(this, version));
 
         HomeViewModel.OnPackageStatusChanged();
         Minecraft.PackageStatusChanged += HomeViewModel.OnPackageStatusChanged;
@@ -94,7 +103,7 @@ public sealed partial class MainWindowViewModel : ViewModelBase
         HomeViewModel.LauncherStatus = "Ready!";
         HomeViewModel.IsLaunching = false;
 
-        if (Flarial.Runtime.Linux.Update.LauncherUpdater.ForRunningInstall() is { } updater)
+        if (updater is not null)
         {
             updater.MarkHealthy();
             if (_settings.AutomaticUpdates) _ = UpdateLauncherAsync(updater);
@@ -105,7 +114,7 @@ public sealed partial class MainWindowViewModel : ViewModelBase
     async Task UpdateLauncherAsync(Flarial.Runtime.Linux.Update.LauncherUpdater updater)
     {
         static void Log(string m) { try { System.IO.File.AppendAllText(System.IO.Path.Combine(Flarial.Runtime.Linux.LinuxPlatform.LauncherDataDirectory, "..", "Linux", "logs", "updater.log"), $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {m}\n"); } catch { } }
-        bool Busy() => Minecraft.IsRunning || SettingsViewModel.SettingsVersionsViewModel.IsInstalling;
+        bool Busy() => HomeViewModel.IsLaunching || SettingsViewModel.SettingsVersionsViewModel.IsInstalling || Minecraft.IsRunning;
         try
         {
             while (Busy()) await Task.Delay(TimeSpan.FromSeconds(30));

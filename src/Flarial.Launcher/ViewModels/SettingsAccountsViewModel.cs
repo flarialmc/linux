@@ -73,7 +73,8 @@ public partial class SettingsAccountsViewModel : ViewModelBase
     async Task OnMicrosoftSignOutAsync()
     {
         MicrosoftBusy = true;
-        try { await Service.SignOutMicrosoftAsync(default); } catch { }
+        try { await Service.SignOutMicrosoftAsync(default); }
+        catch (Exception e) { _main.NotificationArea.Add($"Microsoft sign-out failed: {e.Message}"); }
         await RefreshAsync(); MicrosoftBusy = false;
     }
 

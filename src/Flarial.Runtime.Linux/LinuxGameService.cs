@@ -23,65 +23,69 @@ public sealed class LinuxGameService : IGameService
     public bool IsSideloaded => false;
 
     public bool IsInstalled => InstalledVersions.Count > 0;
-    public bool IsRunning => Core.IsRunning;
+    public bool IsRunning => Core.FindGamePid() is not null;
 
-    static IEnumerable<string> ReleaseDirs()
+    static readonly SemaphoreSlim Operation = new(1, 1);
+
+    static List<string> ReleaseDirs()
     {
         var root = Path.Combine(Paths.Games, "release");
-        if (!Directory.Exists(root)) yield break;
-        foreach (var d in Directory.GetDirectories(root).OrderByDescending(d => d, StringComparer.Ordinal))
-            if (Path.GetFileName(d) != "etc" && Backend.Xodus.IsInstalled(d)) yield return d;
+        if (!Directory.Exists(root)) return [];
+        try
+        {
+            return Directory.GetDirectories(root)
+                .Select(dir => (Dir: dir, Version: Version.TryParse(Path.GetFileName(dir), out var v) ? v : null))
+                .Where(d => d.Version is { Build: >= 0 } && d.Version.ToString() == Path.GetFileName(d.Dir) && Backend.Xodus.IsInstalled(d.Dir))
+                .OrderByDescending(d => d.Version).Select(d => d.Dir).ToList();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            LaunchLog.Note($"Could not list installed games: {e.Message}");
+            return [];
+        }
     }
 
-    /// <summary>The selected build: the Paths.Content link target when valid, else the newest installed.</summary>
-    internal static string? ActiveDir()
+    internal static string? ActiveDir() => ActiveDir(ReleaseDirs());
+
+    static string? ActiveDir(List<string> dirs)
     {
-        var target = new FileInfo(Paths.Content).LinkTarget;
-        if (target is { } && Backend.Xodus.IsInstalled(target)) return target;
-        return ReleaseDirs().FirstOrDefault();
+        var target = new DirectoryInfo(Paths.Content).LinkTarget is { } link ? Path.GetFullPath(link, Paths.Root) : null;
+        return target is not null && dirs.Contains(target) ? target : dirs.FirstOrDefault();
     }
 
-    /// <summary>"1.26.51.1" -> "1.26.51" (VersionItem.Version format).</summary>
-    static string VersionOf(string dir) => string.Join('.', Path.GetFileName(dir.TrimEnd('/')).Split('.').Take(3));
+    static string VersionOf(string dir) => Version.Parse(Path.GetFileName(dir)).ToString(3);
 
     public string? InstalledVersion => ActiveDir() is { } d ? VersionOf(d) : null;
-    public IReadOnlyList<string> InstalledVersions => ReleaseDirs().Select(VersionOf).ToList();
+    public IReadOnlyList<string> InstalledVersions => ReleaseDirs().Select(VersionOf).Distinct().ToList();
 
-    static void PointContentAt(string? dir)
+    public async Task<IReadOnlyList<VersionItem>> ListVersionsAsync(CancellationToken ct) =>
+        (await Backend.Xodus.ListVersionsAsync(Edition.Release, ct))
+            .Select(build => new VersionItem(new GameVersion(build.Version), build.Urls.ToArray())).ToList();
+
+    public bool SelectVersion(string version) => ChangeVersion(version, false);
+    public bool DeleteVersion(string version) => ChangeVersion(version, true);
+
+    bool ChangeVersion(string version, bool delete)
     {
-        var link = new FileInfo(Paths.Content);
-        if (link.LinkTarget is { } || link.Exists) link.Delete();
-        if (dir is { }) File.CreateSymbolicLink(Paths.Content, dir);
-    }
-
-    public bool SelectVersion(string version)
-    {
-        var dir = Paths.GameDir("release", version);
-        if (IsRunning || !Backend.Xodus.IsInstalled(dir)) return false;
-        PointContentAt(dir);
-        Raise();
-        return true;
-    }
-
-    public bool DeleteVersion(string version)
-    {
-        var dir = Paths.GameDir("release", version);
-        if (IsRunning || !Directory.Exists(dir)) return false;
-        var wasActive = ActiveDir() is { } a && VersionOf(a) == version;
-
-        // a dev-seed entry is a symlink into another install: drop only the link, never follow it
-        if (new FileInfo(dir).LinkTarget is { }) new FileInfo(dir).Delete();
-        else
+        if (!Operation.Wait(0)) return false;
+        try
         {
-            var games = Path.GetFullPath(Paths.Games) + Path.DirectorySeparatorChar;
-            if (!Path.GetFullPath(dir).StartsWith(games, StringComparison.Ordinal)) return false;
-            Directory.Delete(dir, true);
+            if (Core.FindGamePid() is not null) return false;
+            var dirs = ReleaseDirs();
+            var active = ActiveDir(dirs);
+            var dir = active is not null && VersionOf(active) == version ? active : dirs.FirstOrDefault(d => VersionOf(d) == version);
+            if (dir is null) return false;
+            if (!delete) Paths.SetLink(Paths.Content, dir);
+            else
+            {
+                if (active == dir) Paths.SetLink(Paths.Content, dirs.FirstOrDefault(d => d != dir));
+                if (new DirectoryInfo(dir).LinkTarget is not null) File.Delete(dir);
+                else Directory.Delete(dir, true);
+            }
+            Raise();
+            return true;
         }
-
-        if (wasActive || new FileInfo(Paths.Content).LinkTarget is { } t && !Backend.Xodus.IsInstalled(t))
-            PointContentAt(ReleaseDirs().FirstOrDefault());
-        Raise();
-        return true;
+        finally { Operation.Release(); }
     }
 
     // ---- status events (polled: the game can start/stop outside the launcher)
@@ -97,20 +101,36 @@ public sealed class LinuxGameService : IGameService
         remove { _changed -= value; }
     }
 
-    string State() => $"{InstalledVersion}|{IsRunning}";
-
-    bool _cleaning;
+    int _polling;
 
     void Poll()
     {
-        // the window is gone but wine never exited: clean the stale instance up so the next Launch works
-        if (!_cleaning && Core.FindGamePid() is { } pid && GameWatch.Hung(pid))
+        if (Interlocked.Exchange(ref _polling, 1) != 0) return;
+        try { PollGame(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            _cleaning = true;
-            LaunchLog.Note($"game pid {pid} outlived its window by 5 s: cleaning up the stale instance");
-            Task.Run(async () => { try { await Core.KillAsync(CancellationToken.None); } finally { _cleaning = false; Raise(); } });
+            LaunchLog.Note($"Could not refresh game status: {e.Message}");
         }
-        var s = State(); if (s != _last) { _last = s; Raise(); }
+        finally { Volatile.Write(ref _polling, 0); }
+    }
+
+    void PollGame()
+    {
+        var pid = Core.FindGamePid();
+        if (pid is { } id && GameWatch.Hung(id) && Operation.Wait(0))
+        {
+            try
+            {
+                if (Core.FindGamePid() == pid && GameWatch.Hung(pid.Value))
+                {
+                    LaunchLog.Note($"game pid {pid} outlived its window by 5 s: cleaning up the stale instance");
+                    Core.KillAsync(CancellationToken.None).GetAwaiter().GetResult();
+                    pid = Core.FindGamePid();
+                }
+            }
+            finally { Operation.Release(); }
+        }
+        var s = $"{InstalledVersion}|{pid}"; if (s != _last) { _last = s; Raise(); }
     }
 
     void Raise()
@@ -120,7 +140,18 @@ public sealed class LinuxGameService : IGameService
     }
 
     // ---- install
-    public async Task InstallAsync(VersionItem version, string uri, Action<int, bool> progress)
+    public async Task InstallAsync(VersionItem version, Action<int, bool> progress)
+    {
+        if (!Operation.Wait(0)) throw new InvalidOperationException("Another game operation is in progress.");
+        try
+        {
+            if (await Task.Run(Core.FindGamePid) is not null) throw new InvalidOperationException("Close Minecraft before installing a version.");
+            await InstallCoreAsync(version, progress);
+        }
+        finally { Operation.Release(); }
+    }
+
+    async Task InstallCoreAsync(VersionItem version, Action<int, bool> progress)
     {
         if (!Backend.Xodus.IsLoggedIn) throw new InvalidOperationException("Sign in to your Microsoft account in Settings > Accounts to download Minecraft.");
         var ct = CancellationToken.None;
@@ -130,16 +161,22 @@ public sealed class LinuxGameService : IGameService
         // work units: engine download dominates; the game download is the rest
         double wP = needProton ? 30 : 0, wU = needUmu ? 3 : 0, wX = 3, wPf = needPrefix ? 12 : 0, wG = 45, wPrep = 3;
         var total = wP + wU + wX + wPf + wG + wPrep; double done = 0;
-        void Step(double w, bool installing, double f) => progress((int)Math.Min(100, (done + w * f) / total * 100), installing);
-        IProgress<double> Rep(double w, bool installing) => new Progress<double>(f => Step(w, installing, f));
+        IProgress<double> Rep(double w, bool installing)
+        {
+            var start = done;
+            return new Progress<double>(f =>
+            {
+                if (start == done) progress((int)((start + w * Math.Clamp(f, 0, 1)) / total * 100), installing);
+            });
+        }
 
         progress(0, false);
         await Backend.Xodus.EnsureInstalledAsync(Rep(wX, false), ct); done += wX;
+        progress((int)(done / total * 100), false);
 
         // game first: sign-in / ownership / disk problems fail within seconds, before the multi-GB engine download and the prefix setup
         var dest = Paths.GameDir("release", version.Version);
-        var urls = new[] { uri }.Concat(version.DownloadUris.Where(u => u != uri)).ToList();
-        GameBuild build = new(Edition.Release, version.Version, version.Version, urls);
+        GameBuild build = new(Edition.Release, version.Version, version.Version, version.DownloadUris);
         await Backend.Xodus.InstallAsync(build, dest, Rep(wG, false), ct); done += wG;
 
         if (needProton) { await engine.EnsureProtonAsync(Rep(wP, false), ct); done += wP; }
@@ -159,7 +196,7 @@ public sealed class LinuxGameService : IGameService
         await Backend.Prefix.PrepareGameAsync(dest, null, ct);
 
         // the installed build becomes the selected one
-        PointContentAt(dest);
+        Paths.SetLink(Paths.Content, dest);
         progress(100, true);
         Raise();
     }
@@ -184,9 +221,20 @@ public sealed class LinuxGameService : IGameService
             return "Minecraft cannot start: this Microsoft account does not own Minecraft Bedrock Edition.";
         if (System.Text.RegularExpressions.Regex.IsMatch(text, "unable to initialize credentials|invalid sts token|no user token|not logged in|didn't log in|failed to get exchange ms token", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
             return "Minecraft cannot start: the Microsoft sign-in has expired. Sign in again in Settings > Accounts.";
+        if (text.Contains("no space left on device", StringComparison.OrdinalIgnoreCase))
+            return "Minecraft could not start. Check free space on the game drive and in /dev/shm.";
+        if (text.Contains("flarial: cannot stage", StringComparison.OrdinalIgnoreCase))
+            return "Minecraft could not start. Check that the staging directory is writable and has enough space.";
         return null;
     }
     public uint? Launch()
+    {
+        if (!Operation.Wait(0)) return null;
+        try { return LaunchSelected(); }
+        finally { Operation.Release(); }
+    }
+
+    uint? LaunchSelected()
     {
         if (Core.FindGamePid() is { } running)
         {
@@ -207,7 +255,7 @@ public sealed class LinuxGameService : IGameService
             var logStart = File.Exists(log) ? new FileInfo(log).Length : 0;
             var pid = Core.LaunchAsync(dir, LaunchSettings.Current, CancellationToken.None).GetAwaiter().GetResult();
             if (pid is { }) LastLaunchUtc = DateTime.UtcNow;
-            else if (LaunchError(log, logStart) is { } why) LinuxPlatform.Notify?.Invoke(why);
+            else LinuxPlatform.Notify?.Invoke(LaunchError(log, logStart) ?? $"Minecraft did not start. Check {log} and launch.log for this attempt.");
             Raise();
             return pid;
         }

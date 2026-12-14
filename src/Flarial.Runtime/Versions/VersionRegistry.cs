@@ -1,43 +1,20 @@
+using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
-using Flarial.Runtime.Game;
 using Flarial.Runtime.Services;
 
 namespace Flarial.Runtime.Versions;
 
 public sealed class VersionRegistry : IEnumerable<VersionItem>
 {
-    sealed class VersionItemComparer : IComparer<VersionItem>
-    {
-        public int Compare(VersionItem? x, VersionItem? y)
-        {
-            GameVersion a = x!._version;
-            GameVersion b = y!._version;
-
-            if (b._major != a._major)
-                return b._major.CompareTo(a._major);
-
-            if (b._minor != a._minor)
-                return b._minor.CompareTo(a._minor);
-
-            return b._build.CompareTo(a._build);
-        }
-    }
-
-    public static string InstalledVersion
-    {
-        get
-        {
-            return new GameVersion(Platform.Platform.Game.InstalledVersion!).ToString();
-        }
-    }
-
-    static readonly VersionItemComparer s_comparer = new();
+    public static string InstalledVersion => Platform.Platform.Game.InstalledVersion is { } version
+        ? new GameVersion(version).ToString() : "0.0.0";
 
     const string SupportedVersionsUri = "https://cdn.flarial.xyz/launcher/Versions.json";
-    const string GameLaunchHelperUri = "https://cdn.flarial.xyz/launcher/gamelaunchhelper.dll";
-    const string DownloadLinksUri = "https://raw.githubusercontent.com/MinecraftBedrockArchiver/GdkLinks/master/urls.min.json";
 
     readonly List<VersionItem> _versionItems;
     readonly HashSet<GameVersion> _gameVersions;
@@ -51,55 +28,24 @@ public sealed class VersionRegistry : IEnumerable<VersionItem>
 
     public string PreferredVersion { get; }
 
-    public bool IsSupported
-    {
-        get
-        {
-            GameVersion gameVersion = new(Platform.Platform.Game.InstalledVersion!);
+    public bool IsSupported => Platform.Platform.Game.InstalledVersion is { } version &&
+        _gameVersions.Contains(new GameVersion(version).Truncate());
 
-            var truncatedVersion = gameVersion.Truncate();
-            return _gameVersions.Contains(truncatedVersion);
-        }
+    public static async Task<VersionRegistry> GetAsync()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var supported = HttpService.GetJsonAsync<List<string>>(SupportedVersionsUri, timeout.Token);
+        var builds = Platform.Platform.Game.ListVersionsAsync(timeout.Token);
+        await Task.WhenAll(supported, builds);
+        HashSet<GameVersion> versions = [];
+        foreach (var item in await supported ?? [])
+            if (Version.TryParse(item, out var version) && version.Build >= 0)
+                versions.Add(new GameVersion(item).Truncate());
+
+        var items = (await builds).Where(item => versions.Contains(item._version.Truncate())).ToList();
+        if (items.Count == 0) throw new InvalidDataException("No supported Minecraft builds are available.");
+        return new VersionRegistry(versions, items);
     }
-
-    public static Task<VersionRegistry> GetAsync() => Task.Run(static async () =>
-    {
-        var gameLaunchHelperTask = HttpService.GetBytesAsync(GameLaunchHelperUri);
-        var supportedVersionsTask = HttpService.GetJsonAsync<List<string>>(SupportedVersionsUri);
-        var downloadLinksTask = HttpService.GetJsonAsync<Dictionary<string, Dictionary<string, string[]>>>(DownloadLinksUri);
-
-        await Task.WhenAll(gameLaunchHelperTask, supportedVersionsTask, downloadLinksTask);
-
-        var downloadLinks = await downloadLinksTask;
-        var gameLaunchHelper = await gameLaunchHelperTask;
-        var supportedVersions = await supportedVersionsTask;
-
-        List<VersionItem> versionItems = [];
-        HashSet<GameVersion> gameVersions = new(supportedVersions.Count);
-
-        foreach (var version in supportedVersions)
-        {
-            GameVersion gameVersion = new(version);
-            gameVersions.Add(gameVersion.Truncate());
-        }
-
-        foreach (var item in downloadLinks["release"])
-        {
-            var index = item.Key.LastIndexOf('.');
-            var downloadVersion = item.Key[..index];
-
-            GameVersion gameVersion = new(downloadVersion);
-            var truncatedVersion = gameVersion.Truncate();
-
-            if (!gameVersions.Contains(truncatedVersion))
-                continue;
-
-            versionItems.Add(new(gameVersion, item.Value, gameLaunchHelper));
-        }
-
-        versionItems.Sort(s_comparer);
-        return new VersionRegistry(gameVersions, versionItems);
-    });
 
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 

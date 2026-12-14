@@ -46,3 +46,16 @@ jobs:
 
       - name: Check the Xodus login environment
         run: dotnet run --project tests/XodusLoginEnvironment/XodusLoginEnvironment.csproj --configuration Release
+
+      - name: Check installer consent, signed updates and rollback
+        run: |
+          sh -n packaging/install.sh
+          python3 tools/test-dependencies.py
+          export XDG_DATA_HOME="$(mktemp -d)"
+          export HOME="$XDG_DATA_HOME"
+          publish/Flarial.Launcher --selftest-dependencies
+          publish/Flarial.Launcher --selftest-updater
+          publish/Flarial.Launcher --selftest-import
+
+      - name: Check Linux downloads and startup
+        run: dotnet run --project tests/LinuxRuntime --configuration Release

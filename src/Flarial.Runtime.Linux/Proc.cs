@@ -23,16 +23,35 @@ static class Proc
     /// <summary>Runs to completion appending combined output to a log file; returns exit code (-1 on timeout).</summary>
     public static async Task<int> RunAsync(ProcessStartInfo info, string? logPath, TimeSpan timeout, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
+        if (logPath is not null) Directory.CreateDirectory(Path.GetDirectoryName(logPath)!);
+        using var log = logPath is null ? null : new StreamWriter(logPath, true, Encoding.UTF8) { AutoFlush = true };
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(timeout);
         using var p = Process.Start(info)!;
         p.StandardInput.Close();
-        StreamWriter? log = null;
-        if (logPath is { }) { Directory.CreateDirectory(Path.GetDirectoryName(logPath)!); log = new(logPath, true, Encoding.UTF8) { AutoFlush = true }; }
-        async Task Pump(StreamReader r) { string? l; while ((l = await r.ReadLineAsync()) is { }) { if (log is { }) lock (log) log.WriteLine(l); } }
-        var pumps = Task.WhenAll(Pump(p.StandardOutput), Pump(p.StandardError));
-        using var cts = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(ct); cts.CancelAfter(timeout);
-        try { await p.WaitForExitAsync(cts.Token); await pumps; return p.ExitCode; }
-        catch (OperationCanceledException) { try { p.Kill(true); } catch { } ct.ThrowIfCancellationRequested(); return -1; }
-        finally { log?.Dispose(); }
+        async Task Pump(StreamReader reader)
+        {
+            try
+            {
+                while (await reader.ReadLineAsync(deadline.Token).ConfigureAwait(false) is { } line)
+                    if (log is not null) lock (log) log.WriteLine(line);
+            }
+            catch { deadline.Cancel(); throw; }
+        }
+
+        using var stop = deadline.Token.Register(() => { try { p.Kill(true); } catch { } });
+        try
+        {
+            await Task.WhenAll(p.WaitForExitAsync(), Pump(p.StandardOutput), Pump(p.StandardError)).ConfigureAwait(false);
+            deadline.Token.ThrowIfCancellationRequested();
+            return p.ExitCode;
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            ct.ThrowIfCancellationRequested();
+            return -1;
+        }
     }
 
     public static int Run(string file, IEnumerable<string> args) => RunAsync(Info(file, args), null, TimeSpan.FromMinutes(10)).GetAwaiter().GetResult();

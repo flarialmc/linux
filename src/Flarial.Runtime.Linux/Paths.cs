@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 
 namespace Flarial.Runtime.Linux;
 
@@ -62,6 +63,43 @@ static class Paths
     public static string BcryptShim => Dir("cache", "flarial_bcrypt_shim.dll");
 
     public static string GameDir(string edition, string version) => Dir("games", edition, version);
+
+    [DllImport("libc", SetLastError = true)] static extern int rename(string from, string to);
+
+    [DllImport("libc", SetLastError = true)] static extern int renameat2(int fromDir, string from, int toDir, string to, uint flags);
+
+    public static void ReplaceDirectory(string staged, string dest)
+    {
+        var linked = new DirectoryInfo(dest).LinkTarget is not null;
+        if (!linked && !Directory.Exists(dest)) { Directory.Move(staged, dest); return; }
+        const int AtFdcwd = -100;
+        const uint Exchange = 2;
+        if (renameat2(AtFdcwd, staged, AtFdcwd, dest, Exchange) != 0)
+            throw new IOException($"Could not replace {dest} (error {Marshal.GetLastPInvokeError()}). The previous install was kept.");
+        if (linked) File.Delete(staged);
+        else Directory.Delete(staged, true);
+    }
+
+    public static void SetLink(string path, string? target)
+    {
+        var link = new FileInfo(path);
+        if (link.LinkTarget is null && Path.Exists(path)) throw new IOException($"Cannot replace {path} because it is not a symbolic link.");
+        if (link.LinkTarget == target) return;
+        if (target is null) { File.Delete(path); return; }
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var tmp = path + "." + Guid.NewGuid().ToString("N");
+        File.CreateSymbolicLink(tmp, target);
+        try
+        {
+            if (rename(tmp, path) != 0) throw new IOException($"Could not update {path} (error {Marshal.GetLastPInvokeError()}).");
+        }
+        finally { File.Delete(tmp); }
+    }
+
+    public static bool HasData(string file) => new FileInfo(file) is { Exists: true, Length: > 0 };
+
+    public static bool Executable(string file) => HasData(file) &&
+        (File.GetUnixFileMode(file) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
 
     public static void Ensure()
     {

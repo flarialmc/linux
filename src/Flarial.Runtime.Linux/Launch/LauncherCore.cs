@@ -38,8 +38,13 @@ sealed class LauncherCore(IEngine engine, IXodus xodus, IPrefix prefix, IXboxAut
         // IsRunning is false: whatever still lives in our prefix (a previous session's wineserver, a hung injector.exe, umu/xodus) is stale and would
         // make the injector and the registry write talk to the wrong wineserver. A launch in progress owns its own chain: never touch that.
         if (Interlocked.Exchange(ref s_launching, 1) != 0) throw new InvalidOperationException("A launch is already in progress.");
-        try { return await LaunchCoreAsync(gameDir, settings, ct); }
-        finally { Volatile.Write(ref s_launching, 0); }
+        uint? pid = null;
+        try { return pid = await LaunchCoreAsync(gameDir, settings, ct); }
+        finally
+        {
+            if (pid is null) ReadyGate.Stop();
+            Volatile.Write(ref s_launching, 0);
+        }
     }
 
     static int s_launching;
@@ -53,34 +58,20 @@ sealed class LauncherCore(IEngine engine, IXodus xodus, IPrefix prefix, IXboxAut
             await KillAsync(ct);
             LaunchLog.Phase(ProcScan.PrefixPids().Count is var left and > 0 ? $"stale cleanup incomplete: {left} process(es) remain" : "stale cleanup done");
         }
+        await xodus.EnsureInstalledAsync(null, ct);
         ReadyGate.Start();
         var mlog = Path.Combine(Paths.Logs, "minecraft.log");
         LaunchLog.GameLogOffset = File.Exists(mlog) ? new FileInfo(mlog).Length : 0;
         LaunchLog.Phase("settings loaded (diagnostics=" + settings.Diagnostics + ")");
 
-        // the Xbox refresh is network only and independent of the prefix work: run both at once
-        var xboxTask = Task.Run(async () =>
-        {
-            try { return await xbox.RefreshAsync(ct); }
-            catch (OperationCanceledException) { throw; }
-            catch { return new XboxSession(false, null, null, null); }
-        }, ct);
-        var umuEntry = Paths.UmuRun;
-        var prep = Task.Run(async () =>
-        {
-            await LaunchLog.Time("prefix ensure setup", prefix.EnsureSetupAsync(null, ct));
-            await LaunchLog.Time("prefix prepare game (cacert/gdk deps/gameinput)", prefix.PrepareGameAsync(gameDir, null, ct));
-            LinkContent(gameDir);
-            LaunchLog.Phase("content link");
-            umuEntry = ExtractUmu();
-            LaunchLog.Phase("umu entry ready (" + (umuEntry == Paths.UmuRun ? "zipapp" : "extracted") + ")");
-        }, ct);
         WriteWrapper();
         Directory.CreateDirectory(Paths.Logs);
+        Paths.SetLink(Paths.Content, gameDir);
+        LaunchLog.Phase("content link");
         // xodus decrypt + licence check (~1.6 s) needs neither the Xbox session nor the prefix prep: start it right away on a ready prefix.
         // The wrapper waits for the "go" file (session-dependent env + umu entry) before it execs umu, so the network/prep work hides under the decrypt.
         var goFile = Path.Combine(Paths.Run, "launch-go");
-        try { File.Delete(goFile); } catch { }
+        File.Delete(goFile);
         System.Diagnostics.Process? chain = null;
         System.Diagnostics.Process Start(XboxSession session)
         {
@@ -92,26 +83,42 @@ sealed class LauncherCore(IEngine engine, IXodus xodus, IPrefix prefix, IXboxAut
         var early = prefix.IsReady;
         if (early)
         {
-            LinkContent(gameDir); // xodus runs with Paths.Content as its working directory
             chain = Start(new XboxSession(false, null, null, null));
             LaunchLog.Phase("xodus-cli run started early (decrypt + licence check, then wrapper waits for go)");
         }
+        using var earlyChain = chain;
+        var xboxTask = Task.Run(async () =>
+        {
+            try { return await xbox.RefreshAsync(ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch { return new XboxSession(false, null, null, null); }
+        }, ct);
+        var umuEntry = Paths.UmuRun;
+        var prep = Task.Run(async () =>
+        {
+            await LaunchLog.Time("prefix ensure setup", prefix.EnsureSetupAsync(null, ct));
+            await LaunchLog.Time("prefix prepare game (cacert/gdk deps/gameinput)", prefix.PrepareGameAsync(gameDir, null, ct));
+            umuEntry = ExtractUmu();
+            LaunchLog.Phase("umu entry ready (" + (umuEntry == Paths.UmuRun ? "zipapp" : "extracted") + ")");
+        }, ct);
         try
         {
-            var session = await LaunchLog.Time("xbox refresh (parallel)", xboxTask);
-            await prep;
+            await Task.WhenAll(xboxTask, prep);
+            var session = await xboxTask;
             await LaunchLog.Time($"set refresh token (online={session.Online})", prefix.SetRefreshTokenAsync(session.RefreshToken, ct));
-            var go = $"export FLARIAL_UMU_RUN='{umuEntry}'\n" + (session.Online && session.DeviceJsonPath is { } dj ? $"export WINEGDK_PREAUTH_DEVICE='Z:{dj.Replace('/', '\\')}'\n" : "unset WINEGDK_PREAUTH_DEVICE\n");
+            static string Quote(string value) => "'" + value.Replace("'", "'\\''") + "'";
+            var go = $"export FLARIAL_UMU_RUN={Quote(umuEntry)}\n" + (session.Online && session.DeviceJsonPath is { } dj ? $"export WINEGDK_PREAUTH_DEVICE={Quote("Z:" + dj.Replace('/', '\\'))}\n" : "unset WINEGDK_PREAUTH_DEVICE\n");
             File.WriteAllText(goFile + ".tmp", go); File.Move(goFile + ".tmp", goFile, true);
             LaunchLog.Phase("go file written (session + umu entry)");
             if (chain is null) { chain = Start(session); LaunchLog.Phase("xodus-cli run started (decrypt + licence check, then wrapper, then umu)"); }
         }
         catch
         {
-            try { File.WriteAllText(goFile, "exit 1\n"); } catch { } // release the waiting wrapper
+            try { chain?.Kill(true); } catch { }
             throw;
         }
-        using var _chain = chain!;
+        using var lateChain = earlyChain is null ? chain : null;
+        using var cancel = ct.Register(() => { try { chain.Kill(true); } catch { } });
 
         var deadline = DateTime.UtcNow + GameWait;
         DateTime? exited = null;
@@ -120,9 +127,18 @@ sealed class LauncherCore(IEngine engine, IXodus xodus, IPrefix prefix, IXboxAut
             ct.ThrowIfCancellationRequested();
             if (FindGamePid() is { } pid) { LaunchLog.Phase($"game process found (pid {pid})"); return pid; }
             // umu may hand off and exit while wine keeps starting; give it a moment before giving up.
-            if (chain!.HasExited) { exited ??= DateTime.UtcNow; if (DateTime.UtcNow - exited > TimeSpan.FromSeconds(3)) { LaunchLog.Phase("chain exited, no game process"); return null; } }
+            if (chain!.HasExited)
+            {
+                exited ??= DateTime.UtcNow;
+                if (DateTime.UtcNow - exited > TimeSpan.FromSeconds(3))
+                {
+                    LaunchLog.Phase($"Launch chain exited with code {chain.ExitCode} before Minecraft started. See {mlog}.");
+                    return null;
+                }
+            }
             await Task.Delay(150, ct);
         }
+        try { chain.Kill(true); } catch { }
         LaunchLog.Phase("timed out waiting for the game process");
         return null;
     }
@@ -148,17 +164,6 @@ sealed class LauncherCore(IEngine engine, IXodus xodus, IPrefix prefix, IXboxAut
             return dir;
         }
         catch { return Paths.UmuRun; }
-    }
-
-    /// <summary>Paths.Content -> gameDir (the launch cwd and the NT path the wrapper passes to umu).</summary>
-    static void LinkContent(string gameDir)
-    {
-        var info = new FileInfo(Paths.Content);
-        if (info.LinkTarget == gameDir) return;
-        if (info.LinkTarget is { }) info.Delete();
-        else if (Directory.Exists(Paths.Content) || info.Exists) throw new IOException($"{Paths.Content} is not a symlink.");
-        Directory.CreateDirectory(Path.GetDirectoryName(Paths.Content)!);
-        File.CreateSymbolicLink(Paths.Content, gameDir);
     }
 
     static void WriteWrapper()

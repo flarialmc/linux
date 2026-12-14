@@ -125,7 +125,11 @@ public sealed partial class SettingsGeneralViewModel : ViewModelBase
 
         foreach (var file in files)
         {
-            var path = file.TryGetLocalPath()!;
+            if (file.TryGetLocalPath() is not { } path)
+            {
+                _mainWindowViewModel.NotificationArea.Add("Save the file locally before importing it.");
+                continue;
+            }
 
             try
             {
@@ -221,6 +225,11 @@ public sealed partial class SettingsGeneralViewModel : ViewModelBase
             }
 
             await LoginAsync();
+        }
+        catch (Exception)
+        {
+            LoginAvailable = true;
+            _mainWindowViewModel.NotificationArea.Add("Discord sign-in failed. Check your connection and try again.");
         }
         finally { LoginText = "Sign in"; }
     }

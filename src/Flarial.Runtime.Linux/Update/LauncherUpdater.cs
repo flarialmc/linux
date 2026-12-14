@@ -2,7 +2,6 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using System.Threading;
@@ -27,8 +26,6 @@ public sealed class LauncherUpdater
         /8mmGUIAdy66nSToJU7whtSWcAjZDojWUhB29xSvmAM+bX1h5eknNadUUQ==
         -----END PUBLIC KEY-----
         """;
-
-    [DllImport("libc", SetLastError = true)] static extern int rename(string from, string to);
 
     readonly string _root, _manifestUrl, _publicKey;
     readonly Action<string> _log;
@@ -67,12 +64,28 @@ public sealed class LauncherUpdater
     string? LinkName(string link) => Directory.Exists(Path.Combine(_root, link)) && new DirectoryInfo(Path.Combine(_root, link)).LinkTarget is { } t ? Path.GetFileName(t.TrimEnd('/')) : null;
     public string? CurrentVersion => LinkName("current");
 
-    void Link(string name, string version)
+    void Link(string name, string version) => Paths.SetLink(Path.Combine(_root, name), "versions/" + version);
+
+    static bool Managed(string dir, bool requireExecutable = true)
     {
-        var tmp = Path.Combine(_root, name + ".tmp");
-        File.Delete(tmp);
-        File.CreateSymbolicLink(tmp, "versions/" + version);
-        if (rename(tmp, Path.Combine(_root, name)) != 0) throw new IOException($"rename failed ({Marshal.GetLastPInvokeError()})");
+        var version = Parse(Path.GetFileName(dir));
+        try
+        {
+            return version is not null && new DirectoryInfo(dir).LinkTarget is null &&
+                (!requireExecutable || Paths.Executable(Path.Combine(dir, "Flarial.Launcher"))) &&
+                Parse(File.ReadAllText(Path.Combine(dir, "version.txt"))) == version;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    void InstallDirectory(string src, string version)
+    {
+        Directory.CreateDirectory(Versions);
+        var dest = VersionDir(version);
+        if (new DirectoryInfo(dest).LinkTarget is not null || Directory.Exists(dest) && !Managed(dest, false))
+            throw new IOException($"Cannot replace an unrecognized launcher directory at {dest}.");
+        Paths.ReplaceDirectory(src, dest);
+        Activate(version);
     }
 
     static Version? Parse(string? s) => Version.TryParse(s?.Trim(), out var v) ? v : null;
@@ -94,12 +107,13 @@ public sealed class LauncherUpdater
     /// <summary>Downloads, verifies (size, sha256, ECDSA), extracts and activates. Throws on any failure leaving current untouched.</summary>
     public async Task InstallAsync(UpdateManifest m, Action<long, long>? progress = null, CancellationToken ct = default)
     {
+        if (Parse(m.Version) is null) throw new InvalidDataException("Invalid launcher version.");
         var staging = Path.Combine(_root, "staging");
         if (Directory.Exists(staging)) Directory.Delete(staging, true);
         Directory.CreateDirectory(staging);
         try
         {
-            Log($"downloading {m.Version} from {m.Url}");
+            Log($"downloading {m.Version}");
             var archive = Path.Combine(staging, "archive.tar.zst");
             await Download.FileAsync(m.Url, archive, m.Sha256, progress, ct);
             if (new FileInfo(archive).Length != m.Size) throw new InvalidDataException("size mismatch");
@@ -116,16 +130,13 @@ public sealed class LauncherUpdater
             if (await Proc.RunAsync(Proc.Info("tar", ["--zstd", "-xf", archive, "-C", x]), null, TimeSpan.FromMinutes(5), ct) != 0) throw new IOException("tar extract failed");
             var src = Path.Combine(x, "Flarial.Launcher");
             var exe = Path.Combine(src, "Flarial.Launcher");
-            if (!File.Exists(exe)) throw new InvalidDataException("archive has no Flarial.Launcher executable");
+            if (!Paths.HasData(exe)) throw new InvalidDataException("archive has no Flarial.Launcher executable");
             // the manifest json is unsigned: bind it to the signed archive so an old archive cannot pose as a newer version
             if (Parse(File.ReadAllText(Path.Combine(src, "version.txt"))) != Parse(m.Version)) throw new InvalidDataException("archive version != manifest version");
             File.SetUnixFileMode(exe, File.GetUnixFileMode(exe) | UnixFileMode.UserExecute);
 
-            Directory.CreateDirectory(Versions);
-            var dest = VersionDir(m.Version);
-            if (Directory.Exists(dest)) Directory.Delete(dest, true);
-            Directory.Move(src, dest);
-            Activate(m.Version);
+            ct.ThrowIfCancellationRequested();
+            InstallDirectory(src, m.Version);
             Log($"installed {m.Version}");
         }
         catch (Exception e) { Log($"install {m.Version} failed: {e.Message}"); throw; }
@@ -135,6 +146,8 @@ public sealed class LauncherUpdater
     /// <summary>Swaps current to the given (already present) version, previous to the old current, prunes the rest.</summary>
     public void Activate(string version)
     {
+        if (Parse(version) is null || !Managed(VersionDir(version)))
+            throw new InvalidDataException("The requested launcher version is missing or incomplete.");
         var cur = CurrentVersion;
         if (cur != version)
         {
@@ -143,7 +156,7 @@ public sealed class LauncherUpdater
         }
         var keep = new[] { version, cur, LinkName("previous"), RunningVersion(_root) };
         foreach (var d in Directory.GetDirectories(Versions))
-            if (!keep.Contains(Path.GetFileName(d))) try { Directory.Delete(d, true); Log($"pruned {Path.GetFileName(d)}"); } catch { }
+            if (!keep.Contains(Path.GetFileName(d)) && Managed(d)) try { Directory.Delete(d, true); Log($"pruned {Path.GetFileName(d)}"); } catch { }
     }
 
     // ---- health / rollback ----
@@ -164,7 +177,7 @@ public sealed class LauncherUpdater
     public bool RollbackIfUnhealthy()
     {
         var cur = CurrentVersion; var prev = LinkName("previous");
-        if (cur is null || prev is null || !Directory.Exists(VersionDir(prev))) return false;
+        if (cur is null || prev is null || cur == prev || !Managed(VersionDir(prev))) return false;
         var started = Path.Combine(VersionDir(cur), ".started");
         if (!File.Exists(started) || File.Exists(Path.Combine(VersionDir(cur), ".healthy"))) return false;
         if (DateTime.UtcNow - File.GetLastWriteTimeUtc(started) < TimeSpan.FromSeconds(60)) return false;
@@ -193,33 +206,37 @@ public sealed class LauncherUpdater
         var root = DefaultRoot;
         if (RunningVersion(root) is not null) { Console.WriteLine("already installed"); return 0; }
         var src = AppContext.BaseDirectory.TrimEnd('/');
-        var version = Parse(Core.FlarialLauncher.Version)?.ToString() ?? "0.0.0.0";
+        var version = Core.FlarialLauncher.Version;
+        if (Parse(version) is null) throw new InvalidDataException("Invalid launcher version.");
         var u = new LauncherUpdater(root);
-        var dest = u.VersionDir(version); var tmp = dest + ".tmp";
+        var dest = u.VersionDir(version);
         Directory.CreateDirectory(u.Versions);
-        if (Directory.Exists(tmp)) Directory.Delete(tmp, true);
-        CopyDir(src, tmp);
-        if (Directory.Exists(dest)) Directory.Delete(dest, true);
-        Directory.Move(tmp, dest);
-        u.Activate(version);
+        var tmp = Directory.CreateDirectory(dest + "." + Guid.NewGuid().ToString("N")).FullName;
+        try
+        {
+            var development = File.Exists(Path.Combine(src, "Flarial.Launcher.runtimeconfig.json"));
+            foreach (var entry in Directory.EnumerateFiles(src))
+            {
+                var file = Path.GetFileName(entry);
+                if (file is "Flarial.Launcher" or "libHarfBuzzSharp.so" or "libSkiaSharp.so" or "flarial-launcher.desktop" or "flarial-launcher.png" ||
+                    development && (file is "Flarial.Launcher.deps.json" or "Flarial.Launcher.runtimeconfig.json" || Path.GetExtension(file) is ".dll" or ".so"))
+                    File.Copy(entry, Path.Combine(tmp, file));
+            }
+            if (!Paths.Executable(Path.Combine(tmp, "Flarial.Launcher"))) throw new InvalidDataException("The launcher executable is missing.");
+            File.WriteAllText(Path.Combine(tmp, "version.txt"), version);
+            u.InstallDirectory(tmp, version);
+        }
+        finally { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); }
 
         var binDir = Environment.GetEnvironmentVariable("XDG_BIN_HOME") is { Length: > 0 } b ? b : Path.Combine(Paths.Home, ".local", "bin");
         Directory.CreateDirectory(binDir);
         var bin = Path.Combine(binDir, "flarial-launcher");
-        File.Delete(bin);
-        File.CreateSymbolicLink(bin, Path.Combine(root, "current", "Flarial.Launcher"));
+        Paths.SetLink(bin, Path.Combine(root, "current", "Flarial.Launcher"));
 
         var desktop = Path.Combine(dest, "flarial-launcher.desktop"); var icon = Path.Combine(dest, "flarial-launcher.png");
-        if (File.Exists(desktop)) { var d = Path.Combine(Paths.DataHome, "applications"); Directory.CreateDirectory(d); File.WriteAllText(Path.Combine(d, "flarial-launcher.desktop"), File.ReadAllText(desktop).Replace("@EXEC@", bin)); }
+        if (File.Exists(desktop)) { var d = Path.Combine(Paths.DataHome, "applications"); Directory.CreateDirectory(d); File.WriteAllText(Path.Combine(d, "flarial-launcher.desktop"), File.ReadAllText(desktop).Replace("@EXEC@", $"\"{bin}\"")); }
         if (File.Exists(icon)) { var d = Path.Combine(Paths.DataHome, "icons", "hicolor", "256x256", "apps"); Directory.CreateDirectory(d); File.Copy(icon, Path.Combine(d, "flarial-launcher.png"), true); }
         Console.WriteLine($"installed {version} -> {bin}");
         return 0;
-    }
-
-    static void CopyDir(string from, string to)
-    {
-        Directory.CreateDirectory(to);
-        foreach (var f in Directory.GetFiles(from)) File.Copy(f, Path.Combine(to, Path.GetFileName(f)), true);
-        foreach (var d in Directory.GetDirectories(from)) CopyDir(d, Path.Combine(to, Path.GetFileName(d)));
     }
 }

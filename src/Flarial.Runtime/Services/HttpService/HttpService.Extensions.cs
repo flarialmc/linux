@@ -4,9 +4,11 @@ namespace Flarial.Runtime.Services;
 
 static partial class HttpService
 {
-    internal static async Task<T> GetJsonAsync<T>(string uri)
+    internal static async Task<T> GetJsonAsync<T>(string uri, System.Threading.CancellationToken ct = default)
     {
-        using var stream = await s_client.GetStreamAsync(uri);
+        using var response = await s_client.GetAsync(uri, ct);
+        response.EnsureSuccessStatusCode();
+        using var stream = await response.Content.ReadAsStreamAsync(ct);
         return await JsonService.Default.ReadAsync<T>(stream);
     }
 

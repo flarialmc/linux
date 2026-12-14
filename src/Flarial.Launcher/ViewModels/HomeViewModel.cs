@@ -47,6 +47,12 @@ public sealed partial class HomeViewModel : ViewModelBase, IProgress<int>
 
     async Task OnLaunchAsync()
     {
+        if (IsLaunching) return;
+        if (_mainWindowViewModel.SettingsViewModel.SettingsVersionsViewModel.IsInstalling)
+        {
+            _mainWindowViewModel.NotificationArea.Add("Wait for the Minecraft installation to finish before launching.");
+            return;
+        }
         IsLaunching = true;
         LinuxPlatform.LaunchBegin("click");
         try
@@ -135,6 +141,7 @@ public sealed partial class HomeViewModel : ViewModelBase, IProgress<int>
             });
             var launched = Task.Run(() => client.Launch(prepared));
 
+            await Task.WhenAll(prepared, launched);
             if (!await prepared)
             {
                 var failure = alphaV3 ? FlarialClientAlphaV3._.Failure : default;
@@ -155,6 +162,10 @@ public sealed partial class HomeViewModel : ViewModelBase, IProgress<int>
                 return;
             }
         }
+        catch (Exception e)
+        {
+            _mainWindowViewModel.NotificationArea.Add("Launch failed. " + e.Message);
+        }
         finally
         {
             IsLaunching = false;
@@ -166,6 +177,7 @@ public sealed partial class HomeViewModel : ViewModelBase, IProgress<int>
 
     public void OnPackageStatusChanged()
     {
+        _mainWindowViewModel.SettingsViewModel.SettingsVersionsViewModel.GameRunning = Minecraft.IsRunning;
         if (!Minecraft.IsInstalled)
         {
             GameVersion = "0.0.0";

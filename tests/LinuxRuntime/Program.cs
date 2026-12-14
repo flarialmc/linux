@@ -1,0 +1,287 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using Flarial.Runtime.Linux;
+using Flarial.Runtime.Linux.Engine;
+using Flarial.Runtime.Linux.Launch;
+using Flarial.Runtime.Linux.Xodus;
+
+[assembly: System.Runtime.Versioning.SupportedOSPlatform("linux")]
+
+static void Check(bool ok, string name)
+{
+    if (!ok) throw new Exception(name);
+    Console.WriteLine("ok   " + name);
+}
+
+static async Task<string> Failure(Task operation)
+{
+    try { await operation; }
+    catch (Exception e) when (e is IOException or InvalidOperationException) { return e.Message; }
+    throw new Exception("Expected failure");
+}
+
+var root = Directory.CreateTempSubdirectory("flarial-runtime-").FullName;
+Environment.SetEnvironmentVariable("XDG_DATA_HOME", root);
+Environment.SetEnvironmentVariable("FLARIAL_LINUX_SEED_FROM", null);
+Environment.SetEnvironmentVariable("NO_PROXY", "127.0.0.1");
+Environment.SetEnvironmentVariable("no_proxy", "127.0.0.1");
+using var server = new TcpListener(IPAddress.Loopback, 0);
+server.Start();
+var host = "http://" + server.LocalEndpoint;
+using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+async Task Respond(TcpClient connection)
+{
+    using var client = connection;
+    var stream = client.GetStream();
+    using var reader = new StreamReader(stream);
+    var request = await reader.ReadLineAsync(stop.Token);
+    if (request is null) return;
+    var resumed = false;
+    var second = false;
+    while (await reader.ReadLineAsync(stop.Token) is { Length: > 0 } header)
+    {
+        resumed |= header.StartsWith("Range:", StringComparison.OrdinalIgnoreCase);
+        second |= header.EndsWith("bytes=2-");
+    }
+    if (request.Contains("/silent "))
+    {
+        await reader.ReadLineAsync(stop.Token);
+        return;
+    }
+    var (response, body) = request.Split(' ')[1] switch
+    {
+        "/segmented" when second => ("206 Partial Content\r\nContent-Range: bytes 2-2/3\r\nContent-Length: 1", "c"),
+        "/segmented" when resumed => ("206 Partial Content\r\nContent-Range: bytes 1-1/3\r\nContent-Length: 1", "b"),
+        "/missing" => ("404 Not Found\r\nContent-Length: 0", ""),
+        "/unavailable" => ("503 Service Unavailable\r\nContent-Length: 99999999999999", ""),
+        "/file" when resumed => ("206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2", "bc"),
+        "/expired" when resumed => ("416 Range Not Satisfiable\r\nContent-Length: 0", ""),
+        "/file" or "/expired" => ("200 OK\r\nContent-Length: 3", "abc"),
+        _ => ("200 OK\r\nContent-Length: 4096", "")
+    };
+    await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {response}\r\nConnection: close\r\n\r\n{body}"), stop.Token);
+}
+var serving = Task.Run(async () =>
+{
+    try
+    {
+        while (!stop.IsCancellationRequested)
+            _ = Respond(await server.AcceptTcpClientAsync(stop.Token));
+    }
+    catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+});
+try
+{
+    Paths.Ensure();
+    Check(Paths.Root.StartsWith(root + "/"), "isolated runtime directory");
+    Directory.CreateDirectory(Paths.XodusDir);
+    File.WriteAllText(Path.Combine(Paths.XodusHome, ".xodus-keyring.ron"), "\"user-tokens\" \"user-DA\"");
+    File.WriteAllText(Paths.XodusBin, """
+        #!/bin/sh
+        set -eu
+        if [ "$1" = login ]; then exec sleep 30; fi
+        cd "$3"
+        echo "${2##*/}" >> attempts
+        case "${2##*/}" in
+            terminal)
+                printf '\033[2KDownloading ntfs...              183.79 MiB/    2.32 GiB   8.31 MiB/s [#>---]   8%%not entitled to this content\r'
+                exit 0 ;;
+            disk)
+                printf 'hurt_land1.fsb     0 B/    1 MiB  0 B/s [----] 0%%No space left on device\r'
+                exit 0 ;;
+            waiting) touch .xodus-streaming-tmp.msixvc; exec sleep 30 ;;
+            partial)
+                for file in Minecraft.Windows.exe appxmanifest.xml .xodus-streaming.msixvc; do echo partial > "$file"; done
+                echo "download interrupted at https://example.invalid/private-download"
+                exit 1 ;;
+            invalid) touch Minecraft.Windows.exe appxmanifest.xml .xodus-streaming.msixvc; exit 0 ;;
+            license) echo 'the license could not be read'; seq 1 60; exit 0 ;;
+            empty|unavailable) exit 0 ;;
+            race|always)
+                if [ ! -e raced ] || [ "${2##*/}" = always ]; then
+                    touch raced .xodus-streaming-tmp.msixvc
+                    printf 'Initializing    2 MiB/    2 GiB  2 MiB/s [----] 0%%cache ended before cached_len\r'
+                    exit 1
+                fi ;;
+        esac
+        test ! -e .xodus-streaming-tmp.msixvc
+        printf '\033[2KDownloading    1 MiB/    2 MiB  1 MiB/s [##--] 50%%\r'
+        for file in Minecraft.Windows.exe appxmanifest.xml .xodus-streaming.msixvc; do echo data > "$file"; done
+        """);
+    File.SetUnixFileMode(Paths.XodusBin, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+    var xodus = new XodusClient();
+    Check(XodusClient.ParseProgress("Downloading ntfs...  500 MB/  1 GB  15 MB/s [##--] 50%") == 0.5, "NTFS phase is aggregate progress");
+    Check(XodusClient.ParseProgress("Downloading file  1 MiB/  2 MiB [##--] 50%") is null, "individual files never drive progress");
+    string Dir(string name) => Path.Combine(root, name);
+    string[] Attempts(string name) => File.ReadAllLines(Path.Combine(Dir(name), "attempts"));
+    var progress = new Recorder();
+    Task Install(string name, params string[] mirrors) => xodus.InstallAsync(
+        new(Edition.Release, "1.26.65", "1.26.65.1", mirrors.Select(m => host + "/" + m).ToArray()),
+        Dir(name), progress, stop.Token);
+
+    var game = new LinuxGameService();
+    Check(game.InstalledVersion is null, "a clean install has no active game");
+    var catalog = """
+        {"release":{"1.26.65.1":[null,5,"GOOD","GOOD","BAD"],"1.26.65.0":["GOOD"],"1.26.9":["GOOD"],
+        "1.26.6.4.3":["GOOD"],"1.26.-1":["GOOD"],"1.26.70":["BAD"]}}
+        """.Replace("GOOD", "http://assets1.xboxlive.com/x/7792d9ce-355a-493c-afbd-768f4a77c3b0/g.msixvc")
+           .Replace("BAD", "http://assets1.xboxlive.com/x/7792d9ce-355a-493c-afbd-768f4a77c3b0-other/g.msixvc");
+    File.WriteAllText(Path.Combine(Paths.Cache, "gdk-links.json"), catalog);
+    var listed = await game.ListVersionsAsync(stop.Token);
+    Check(listed.Select(v => v.Version).SequenceEqual(["1.26.65", "1.26.9"]) && listed[0].DownloadUris.Count == 1,
+        "the picker uses validated cached builds in numeric order");
+    try
+    {
+        await game.ListVersionsAsync(new CancellationToken(true));
+        throw new Exception("catalog cancellation ignored");
+    }
+    catch (OperationCanceledException) { }
+    var failure = await Failure(Install("empty", "empty"));
+    Check(!xodus.IsInstalled(Dir("empty")) && failure.Contains("did not complete"), "exit zero alone is never success");
+    failure = await Failure(Install("partial", "partial"));
+    Check(!xodus.IsInstalled(Dir("partial")) && failure.Contains("interrupted") && !failure.Contains("private-download"),
+        "a failed exit cannot publish incomplete files or expose a download URL");
+    await Install("partial", "good");
+    Check(xodus.IsInstalled(Dir("partial")), "retry completes a previously interrupted build");
+    await Install("invalid", "invalid", "good");
+    Check(Attempts("invalid").Length == 2, "empty files cannot masquerade as an installed build");
+    failure = await Failure(Install("license", "license", "good"));
+    Check(failure.Contains("license") && Attempts("license").Length == 1, "license failure survives a noisy exit");
+    await Install("fallback", "empty", "good");
+    Check(Attempts("fallback").SequenceEqual(["empty", "good"]) && progress.Values.Contains(0.5), "mirror fallback and real progress");
+    failure = await Failure(Install("account", "terminal", "good"));
+    Check(failure.Contains("does not own") && Attempts("account").Length == 1, "terminal error on a bar stops retry");
+    failure = await Failure(Install("space", "disk", "good"));
+    Check(failure.Contains("disk space") && Attempts("space").Length == 1, "disk error stops retry");
+    var log = File.ReadAllText(Path.Combine(Paths.Logs, "xodus.log"));
+    Check(log.Contains("not entitled") && log.Contains("game files: False") && !log.Contains("hurt_land1"), "only diagnostics survive redraws");
+    await Install("race", "race");
+    Check(Attempts("race").Length == 2 && xodus.IsInstalled(Dir("race")), "short cache read recovers on clean retry");
+    failure = await Failure(Install("bounded", "always"));
+    Check(Attempts("bounded").Length is > 1 and <= 4 && failure.Contains("cache", StringComparison.OrdinalIgnoreCase), "retry limit");
+    await Install("badsize", "unavailable", "good");
+    Check(xodus.IsInstalled(Dir("badsize")), "ignore HTTP error response size");
+    using var cancel = new CancellationTokenSource(200);
+    try
+    {
+        await xodus.InstallAsync(new(Edition.Release, "1.26.65", "1.26.65.1", [host + "/silent"]), Dir("cancel"), null, cancel.Token);
+        throw new Exception("caller cancellation ignored");
+    }
+    catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+    Check(!File.Exists(Path.Combine(Dir("cancel"), "attempts")), "cancelled probe never starts the CLI");
+    using var loginCancel = new CancellationTokenSource(300);
+    Check(!await xodus.LoginAsync(loginCancel.Token), "cancelling a stuck sign-in closes the helper");
+    using var downloadCancel = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+    var waiting = xodus.InstallAsync(new(Edition.Release, "1.26.65", "1.26.65.1", [host + "/waiting", host + "/good"]), Dir("waiting"), null, downloadCancel.Token);
+    var scratch = Path.Combine(Dir("waiting"), ".xodus-streaming-tmp.msixvc");
+    while (!File.Exists(scratch) && !waiting.IsCompleted) await Task.Delay(10, stop.Token);
+    failure = await Failure(xodus.LogoutAsync(stop.Token));
+    Check(failure.Contains("in progress"), "sign-out cannot interrupt a download");
+    downloadCancel.Cancel();
+    try
+    {
+        await waiting;
+        throw new Exception("download cancellation ignored");
+    }
+    catch (OperationCanceledException) when (downloadCancel.IsCancellationRequested) { }
+    Check(Attempts("waiting").Length == 1 && !File.Exists(scratch), "cancel cleans temporary packages and stops mirror retries");
+
+    var before = Environment.TickCount64;
+    var code = await Proc.RunAsync(Proc.Info("/bin/sh", ["-c", "sleep 3 & exit 0"]), null, TimeSpan.FromMilliseconds(250));
+    Check(code == -1 && Environment.TickCount64 - before < 2500, "inherited output pipes cannot defeat a timeout");
+    try
+    {
+        await Proc.RunAsync(Proc.Info("touch", [Dir("ran")]), null, TimeSpan.FromSeconds(3), new CancellationToken(true));
+        throw new Exception("pre-cancelled process ran");
+    }
+    catch (OperationCanceledException) { }
+    Check(!File.Exists(Dir("ran")), "a pre-cancelled operation never starts a helper");
+    try
+    {
+        await Download.FileAsync(host + "/missing", Dir("missing"), null, ct: stop.Token).WaitAsync(TimeSpan.FromSeconds(2));
+        throw new Exception("missing download reported success");
+    }
+    catch (HttpRequestException e) when (e.StatusCode == HttpStatusCode.NotFound) { }
+    Check(!File.Exists(Dir("missing")), "permanent HTTP errors stop immediately");
+    foreach (var (route, prefix) in new[] { ("file", "a"), ("file", "x"), ("expired", "oversized"), ("segmented", "a") })
+    {
+        var path = Dir(route + "-" + prefix);
+        File.WriteAllText(path + ".part", prefix);
+        await Download.FileAsync(host + "/" + route, path, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", ct: stop.Token);
+        Check(File.ReadAllText(path) == "abc" && !File.Exists(path + ".part"), "verified resume with prefix " + prefix);
+    }
+    Directory.CreateDirectory(Dir("new-engine"));
+    File.WriteAllText(Dir("new-engine/ready"), "ready");
+    Directory.CreateSymbolicLink(Dir("linked-engine"), Dir("fallback"));
+    Paths.ReplaceDirectory(Dir("new-engine"), Dir("linked-engine"));
+    Check(File.Exists(Dir("linked-engine/ready")) && xodus.IsInstalled(Dir("fallback")), "engine replacement never modifies a linked install");
+    var engine = new EngineManager();
+    File.WriteAllText(Paths.EngineRev, EngineManager.PinnedRevision);
+    var cryptbase = Path.Combine(Paths.Engine, "files/lib/wine/x86_64-windows/cryptbase.dll");
+    foreach (var file in new[] { Paths.Wine, Paths.Wineserver, cryptbase })
+    {
+        Check(!engine.IsProtonReady, "incomplete engine must be repaired before startup");
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        File.WriteAllText(file, "file");
+    }
+    Check(!engine.IsProtonReady, "non-executable Wine is not ready");
+    foreach (var file in new[] { Paths.Wine, Paths.Wineserver })
+        File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+    Check(engine.IsProtonReady, "complete Proton installation");
+
+    string Release(string name) => Paths.GameDir("release", name);
+    foreach (var version in new[] { "1.26.9", "1.26.70.1", "unknown", "etc" })
+    {
+        Directory.CreateDirectory(Release(version));
+        foreach (var file in new[] { "Minecraft.Windows.exe", "appxmanifest.xml", ".xodus-streaming.msixvc" })
+            File.WriteAllText(Path.Combine(Release(version), file), "file");
+    }
+    Check(game.InstalledVersions.SequenceEqual(["1.26.70", "1.26.9"]) && game.InstalledVersion == "1.26.70", "newest numeric release wins");
+    File.WriteAllText(Paths.Content, "keep");
+    try { game.SelectVersion("1.26.9"); }
+    catch (IOException) { }
+    Check(File.ReadAllText(Paths.Content) == "keep", "selection preserves unrelated content");
+    File.Delete(Paths.Content);
+    File.CreateSymbolicLink(Paths.Content, "games/release/1.26.9");
+    Check(game.InstalledVersion == "1.26.9" && game.SelectVersion("1.26.70") && game.InstalledVersion == "1.26.70", "relative links and four-part selection");
+    Check(!game.DeleteVersion("etc") && Directory.Exists(Release("etc")), "delete ignores unrelated folders");
+    Check(game.DeleteVersion("1.26.70") && !Directory.Exists(Release("1.26.70.1")) && game.InstalledVersion == "1.26.9", "deleting the active build selects the next installed game");
+    Directory.CreateSymbolicLink(Release("1.26.65"), Dir("fallback"));
+    Check(game.SelectVersion("1.26.65") && game.DeleteVersion("1.26.65") && xodus.IsInstalled(Dir("fallback")), "deleting a linked build preserves the source");
+    Check(game.DeleteVersion("1.26.9") && game.InstalledVersion is null && new FileInfo(Paths.Content).LinkTarget is null, "deleting the final build clears the link");
+    File.WriteAllText(Paths.Settings, """{"diagnostics":"invalid","custom_env":[],"ray_tracing":true}""");
+    Check(!Settings.Diagnostics && Settings.CustomEnv == "" && Settings.RayTracing, "ignore malformed settings individually");
+    File.WriteAllText(Paths.Settings, """{"inject_delay":2147483647,"inject_settle_ms":-1}""");
+    Check(Settings.InjectDelaySeconds == 120 && Settings.InjectSettleMs == 0, "invalid timing settings fall back to safe defaults");
+    var xprop = Dir("xprop");
+    var pathBefore = Environment.GetEnvironmentVariable("PATH");
+    Environment.SetEnvironmentVariable("PATH", root + ":" + pathBefore);
+    try
+    {
+        File.WriteAllText(xprop, "#!/bin/sh\necho '_NET_CLIENT_LIST: no such atom on any window.'\n");
+        File.SetUnixFileMode(xprop, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        Check(GameWatch.HasWindow(123) is null, "a missing X11 property cannot mark a running game as hung");
+        File.WriteAllText(xprop, "#!/bin/sh\ncase $1 in -root) echo '_NET_CLIENT_LIST(WINDOW): window id # 0x1';; *) echo '_NET_WM_PID(CARDINAL) = 123';; esac\n");
+        var probe = File.ReadAllText(xprop);
+        File.WriteAllText(xprop, probe.Replace("(CARDINAL) = 123", ": no such atom"));
+        Check(GameWatch.HasWindow(123) is null, "missing window ownership is inconclusive");
+        File.WriteAllText(xprop, probe);
+        Check(GameWatch.HasWindow(123) == true && GameWatch.HasWindow(456) == false, "identify an X11 game window");
+    }
+    finally { Environment.SetEnvironmentVariable("PATH", pathBefore); }
+    await Install("timeout", "silent");
+    Check(xodus.IsInstalled(Dir("timeout")), "silent size probe cannot block streaming");
+}
+finally
+{
+    stop.Cancel();
+    await serving;
+    Directory.Delete(root, true);
+}
+
+sealed class Recorder : IProgress<double>
+{
+    public readonly List<double> Values = [];
+    public void Report(double value) => Values.Add(value);
+}

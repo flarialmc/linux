@@ -27,6 +27,7 @@ public static class SystemDependencies
         new("gzip", "unpacking the game engine", "gzip", "gzip", "gzip", "gzip"),
         new("zstd", "launcher updates", "zstd", "zstd", "zstd", "zstd"),
         new("openssl", "verifying installer signatures", "openssl", "openssl", "openssl", "openssl"),
+        new("CA certificates", "HTTPS downloads and Microsoft sign-in", "ca-certificates", "ca-certificates", "ca-certificates", "ca-certificates"),
         new("xdg-open", "opening sign-in pages and folders", "xdg-utils", "xdg-utils", "xdg-utils", "xdg-utils"),
         new("xprop", "detecting when the game window closes", "xorg-xprop", "x11-utils", "xprop", "xprop"),
         // xodus-cli links WebKitGTK for its sign-in window, so without it neither `login` nor `run` can even start.
@@ -35,7 +36,14 @@ public static class SystemDependencies
 
     public static string LogPath => Path.Combine(Paths.Logs, "dependencies.log");
     public static List<Tool> Missing(Func<string, bool>? available = null) =>
-        Tools.Where(t => !(available is { } a ? a(t.Command) : t.Library is { } l ? LibraryAvailable(l) : ExecutableOnPath(t.Command))).ToList();
+        Tools.Where(t => !(available is { } a ? a(t.Command) : t.Command == "CA certificates" ? HasCertificates() :
+            t.Library is { } l ? LibraryAvailable(l) : ExecutableOnPath(t.Command))).ToList();
+
+    static bool HasCertificates() =>
+        Directory.Exists(Environment.GetEnvironmentVariable("SSL_CERT_DIR")) ||
+        new[] { Environment.GetEnvironmentVariable("SSL_CERT_FILE"), "/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt", "/var/lib/ca-certificates/ca-bundle.pem" }
+            .Any(path => File.Exists(path) && new FileInfo(path).Length > 0);
 
     // Default x86_64 library directories of the supported families (Fedora/openSUSE lib64, Debian multiarch, Arch lib).
     static readonly string[] LibraryDirectories = ["/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu", "/usr/lib", "/lib64", "/lib", "/usr/local/lib64", "/usr/local/lib"];

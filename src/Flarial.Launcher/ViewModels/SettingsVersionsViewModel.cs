@@ -9,5 +9,8 @@ public sealed partial class SettingsVersionsViewModel : ViewModelBase
     bool _isInstalling;
 
     [Reactive]
+    bool _gameRunning;
+
+    [Reactive]
     AvaloniaList<VersionItemViewModel> _versions = [];
 }

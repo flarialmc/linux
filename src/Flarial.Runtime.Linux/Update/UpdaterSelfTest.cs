@@ -70,6 +70,8 @@ static class UpdaterSelfTest
         var v1 = Make("2026.1.1.1"); var v2 = Make("2026.1.1.2"); var v3 = Make("2026.1.1.3");
         Directory.CreateDirectory(root);
 
+        var unrelated = Directory.CreateDirectory(Path.Combine(root, "versions", "2025.10.1.1")).FullName;
+        File.WriteAllText(Path.Combine(unrelated, "keep"), "keep");
         var m1 = await Offer(v1, "0.0.0.0"); Check("check offers newer", m1 is not null);
         await u.InstallAsync(m1!); Check("install v1 -> current", Cur() == "2026.1.1.1" && Prev() is null);
         Check("exe is executable", (File.GetUnixFileMode(Path.Combine(root, "current", "Flarial.Launcher")) & UnixFileMode.UserExecute) != 0);
@@ -79,6 +81,10 @@ static class UpdaterSelfTest
         await u.InstallAsync((await Offer(v2, "2026.1.1.1"))!); Check("install v2 -> current v2, previous v1", Cur() == "2026.1.1.2" && Prev() == "2026.1.1.1");
         await u.InstallAsync((await Offer(v3, "2026.1.1.2"))!);
         Check("install v3 prunes v1", Cur() == "2026.1.1.3" && Prev() == "2026.1.1.2" && !Directory.Exists(Path.Combine(root, "versions", "2026.1.1.1")));
+        Check("unrelated directory survives pruning", File.Exists(Path.Combine(unrelated, "keep")));
+        Check("cannot activate missing version", await Throws(() => Task.Run(() => u.Activate("2026.1.1.9"))) && Cur() == v3.Version);
+        await u.InstallAsync(v3);
+        Check("reinstall preserves previous", Cur() == v3.Version && Prev() == v2.Version);
         Check("staging cleaned", !Directory.Exists(Path.Combine(root, "staging")));
 
         var v4 = Make("2026.1.1.4");
@@ -96,6 +102,11 @@ static class UpdaterSelfTest
         File.WriteAllText(Path.Combine(cur, ".healthy"), "");
         Check("no rollback when healthy", !u.RollbackIfUnhealthy());
         File.Delete(Path.Combine(cur, ".healthy"));
+        var fallback = Path.Combine(root, "previous", "Flarial.Launcher");
+        var mode = File.GetUnixFileMode(fallback);
+        File.SetUnixFileMode(fallback, UnixFileMode.UserRead);
+        Check("no rollback to a broken previous version", !u.RollbackIfUnhealthy() && Cur() == v3.Version);
+        File.SetUnixFileMode(fallback, mode);
         Check("rollback when never healthy", u.RollbackIfUnhealthy() && Cur() == "2026.1.1.2");
         Check("rolled-back version not re-offered", await Offer(v3, "2026.1.1.2") is null);
 

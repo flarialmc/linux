@@ -302,7 +302,7 @@ internal sealed class PrefixManager(IEngine engine) : IPrefix
     {
         // CA bundle (Proton needs it next to the game, else all TLS fails); refreshed every run
         var cacert = Path.Combine(Paths.Cache, "cacert.pem");
-        if (!File.Exists(cacert)) await Download.FileAsync(CacertUrl, cacert, null);
+        if (!Paths.HasData(cacert)) await Download.FileAsync(CacertUrl, cacert, null, ct: ct);
         foreach (var b in new[] { gameDir, Path.GetDirectoryName(Path.GetFullPath(gameDir).TrimEnd('/'))! })
         {
             var crt = Path.Combine(b, "etc", "ssl", "certs", "ca-bundle.crt");
@@ -319,7 +319,7 @@ internal sealed class PrefixManager(IEngine engine) : IPrefix
             var dst = Path.Combine(gameDir, name);
             // both files already verified (size+mtime unchanged since): nothing to hash, download or swap
             if (File.Exists(cached) && File.Exists(dst) && await HashCache.Sha256Async(cached) == sha && await HashCache.Sha256Async(dst) == sha) continue;
-            await Download.FileAsync($"{GdkDepsUrl}/{name}", cached, sha);
+            await Download.FileAsync($"{GdkDepsUrl}/{name}", cached, sha, ct: ct);
             if (File.Exists(dst) && await Download.Sha256Async(dst) == sha) continue;
             if (File.Exists(dst) && !File.Exists(dst + ".flarial-orig") && !File.Exists(dst + ".bol-orig")) File.Copy(dst, dst + ".flarial-orig");
             File.Copy(cached, dst, true);

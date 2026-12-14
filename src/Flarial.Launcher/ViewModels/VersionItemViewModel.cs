@@ -35,15 +35,11 @@ public sealed partial class VersionItemViewModel : ViewModelBase, IProgress<(int
 
     public ReactiveCommand<ReactiveUI.Primitives.RxVoid, ReactiveUI.Primitives.RxVoid> SelectCommand { get; }
 
-    [Reactive]
-    bool _gameRunning;
-
     public bool IsDeletable => State is VersionItemState.Installed or VersionItemState.Selected;
     public bool IsSelected => State is VersionItemState.Selected;
 
     void OnPackageStatusChanged()
     {
-        GameRunning = Game.IsRunning;
         if (State is VersionItemState.Downloading or VersionItemState.Installing) return;
         State = DiskState;
     }
@@ -105,26 +101,28 @@ public sealed partial class VersionItemViewModel : ViewModelBase, IProgress<(int
 
         Version = $"{versionItem}";
         State = DiskState;
-        GameRunning = Game.IsRunning;
         Minecraft.PackageStatusChanged += OnPackageStatusChanged;
         // changing builds is blocked while the game runs or any install is in progress
-        var idle = this.WhenAnyValue(static _ => _.GameRunning).CombineLatest(_settingsVersionsViewModel.WhenAnyValue(static _ => _.IsInstalling), static (running, installing) => !running && !installing);
+        var idle = _settingsVersionsViewModel.WhenAnyValue(static _ => _.GameRunning).CombineLatest(_settingsVersionsViewModel.WhenAnyValue(static _ => _.IsInstalling), static (running, installing) => !running && !installing)
+            .CombineLatest(_main.HomeViewModel.WhenAnyValue(static _ => _.IsLaunching), static (available, launching) => available && !launching);
         var canDelete = this.WhenAnyValue(static _ => _.State).Select(static _ => _ is VersionItemState.Installed or VersionItemState.Selected).CombineLatest(idle, static (a, b) => a && b);
         var canSelect = this.WhenAnyValue(static _ => _.State).Select(static _ => _ == VersionItemState.Installed).CombineLatest(idle, static (a, b) => a && b);
         DeleteCommand = ReactiveCommand.CreateFromTask(DeleteAsync, canDelete);
         SelectCommand = ReactiveCommand.CreateFromTask(SelectAsync, canSelect);
-        InstallCommand = ReactiveCommand.CreateFromTask(InstallAsync, this.WhenAnyValue(static _ => _.State).Select(static _ => _ == VersionItemState.NotInstalled));
+        InstallCommand = ReactiveCommand.CreateFromTask(InstallAsync, this.WhenAnyValue(static _ => _.State).Select(static _ => _ == VersionItemState.NotInstalled).CombineLatest(idle, static (a, b) => a && b));
     }
 
     public void Report((int Percentage, bool Installing) value)
     {
+        if (!IsProgressing) return;
         InstallPercentage = value.Percentage;
         if (value.Installing) State = VersionItemState.Installing;
     }
 
     async void OnClosing(object? sender, WindowClosingEventArgs args)
     {
-        if (!(args.Cancel = IsProgressing)) return;
+        if (!IsProgressing) return;
+        args.Cancel = true;
         if (InstallingVersionDialogTask is { }) return;
 
         try { await (InstallingVersionDialogTask = _installingVersionDialog.ShowAsync()); }
@@ -161,54 +159,52 @@ public sealed partial class VersionItemViewModel : ViewModelBase, IProgress<(int
         if (!await _installVersionDialog.ShowAsync())
             return;
 
+        if (_settingsVersionsViewModel.IsInstalling || _main.HomeViewModel.IsLaunching) return;
         try
         {
+            _mainWindow.Closing += OnClosing;
             IsProgressing = true;
             _settingsVersionsViewModel.IsInstalling = true;
 
             InstallPercentage = 0;
             State = VersionItemState.Downloading;
 
-            var task = await _versionItem.InstallAsync(this);
-
-            if (task is null)
+            if (!await _versionItem.InstallAsync(this))
             {
                 await _downloadLinksMissingDialog.ShowAsync();
                 return;
             }
-
-            _mainWindow.Closing += OnClosing;
-            try { await task; }
-            catch (Exception e)
-            {
-                Flarial.Runtime.Linux.LinuxPlatform.Notify?.Invoke($"Installing Minecraft {_versionItem} failed: {e.Message}");
-                return;
-            }
+        }
+        catch (Exception e)
+        {
+            Flarial.Runtime.Linux.LinuxPlatform.Notify?.Invoke($"Installing Minecraft {_versionItem} failed: {e.Message}");
+            return;
         }
         finally
         {
-            InstallPercentage = 0;
-            State = DiskState;
-
+            _mainWindow.Closing -= OnClosing;
             IsProgressing = false;
             _settingsVersionsViewModel.IsInstalling = false;
-
-            _mainWindow.Closing -= OnClosing;
+            InstallPercentage = 0;
+            State = DiskState;
         }
 
         await _installedVersionDialog.ShowAsync();
     }
 
-    async Task SelectAsync()
-    {
-        if (!await Task.Run(() => Game.SelectVersion(_versionItem.Version)))
-            Flarial.Runtime.Linux.LinuxPlatform.Notify?.Invoke($"Could not select Minecraft {_versionItem}.");
-    }
+    Task SelectAsync() => ChangeVersionAsync(Game.SelectVersion, "select");
 
     async Task DeleteAsync()
     {
-        if (!await _deleteVersionDialog.ShowAsync()) return;
-        if (!await Task.Run(() => Game.DeleteVersion(_versionItem.Version)))
-            Flarial.Runtime.Linux.LinuxPlatform.Notify?.Invoke($"Could not delete Minecraft {_versionItem}.");
+        if (await _deleteVersionDialog.ShowAsync()) await ChangeVersionAsync(Game.DeleteVersion, "delete");
     }
-}
+
+    async Task ChangeVersionAsync(Func<string, bool> change, string action)
+    {
+        if (_settingsVersionsViewModel.IsInstalling || _main.HomeViewModel.IsLaunching) return;
+        var message = $"Could not {action} Minecraft {_versionItem}.";
+        try { if (await Task.Run(() => change(_versionItem.Version))) return; }
+        catch (Exception e) { message += " " + e.Message; }
+        _main.NotificationArea.Add(message);
+    }
+}

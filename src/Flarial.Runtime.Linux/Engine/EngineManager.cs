@@ -26,9 +26,14 @@ sealed class EngineManager : IEngine
     public string UmuRun => Paths.UmuRun;
     public string Revision => File.Exists(Paths.EngineRev) ? File.ReadAllText(Paths.EngineRev).Trim() : "";
 
+    static bool Complete(string dir) =>
+        Paths.Executable(Path.Combine(dir, "files", "bin", "wine")) &&
+        Paths.Executable(Path.Combine(dir, "files", "bin-wow64", "wineserver")) &&
+        Paths.HasData(Path.Combine(dir, "files", "lib", "wine", "x86_64-windows", "cryptbase.dll"));
+
+    public bool IsProtonReady => Complete(ProtonDir) && (Seeded || Revision == PinnedRevision);
     // ponytail: umu-run is hashed on every check (~1 MB); cache if it ever shows in a profile.
-    public bool IsProtonReady => File.Exists(Wine) && (Seeded || Revision == PinnedRevision);
-    public bool IsUmuReady => File.Exists(UmuRun) && (Seeded || Download.Sha256(UmuRun) == UmuRunSha);
+    public bool IsUmuReady => Paths.HasData(UmuRun) && (Seeded || Download.Sha256(UmuRun) == UmuRunSha);
 
     public async Task EnsureProtonAsync(IProgress<double>? progress, CancellationToken ct)
     {
@@ -45,9 +50,9 @@ sealed class EngineManager : IEngine
         progress?.Report(0.95);
 
         var inner = Path.Combine(tmp, "GDK-Proton-xuser");
-        if (!File.Exists(Path.Combine(inner, "files", "bin", "wine"))) throw new InvalidDataException("engine archive has no files/bin/wine");
-        Remove(Paths.Engine);
-        Directory.Move(inner, Paths.Engine);
+        if (!Complete(inner)) throw new InvalidDataException("The Proton archive is missing Wine, wineserver or cryptbase.dll.");
+        ct.ThrowIfCancellationRequested();
+        Paths.ReplaceDirectory(inner, Paths.Engine);
         Directory.Delete(tmp, true);
         File.WriteAllText(Paths.EngineRev, PinnedRevision);
         File.Delete(tar);
@@ -69,7 +74,7 @@ sealed class EngineManager : IEngine
         var src = Directory.EnumerateFiles(tmp, "umu-run", SearchOption.AllDirectories).FirstOrDefault() ?? throw new FileNotFoundException("umu-run missing from package");
         if (await Download.Sha256Async(src) != UmuRunSha) throw new InvalidDataException("umu-run SHA-256 mismatch");
 
-        Remove(Paths.UmuDir); // only drops a seed symlink; a real dir is kept (steamrt3 cache)
+        if (new DirectoryInfo(Paths.UmuDir).LinkTarget is not null) File.Delete(Paths.UmuDir);
         Directory.CreateDirectory(Paths.UmuDir);
         var dst = Paths.UmuRun + ".tmp";
         File.Copy(src, dst, true);
@@ -87,11 +92,5 @@ sealed class EngineManager : IEngine
         var code = await Proc.RunAsync(Proc.Info("tar", ["-xf", tar, "-C", dest]), Path.Combine(Paths.Logs, "setup.log"), TimeSpan.FromMinutes(20), ct);
         ct.ThrowIfCancellationRequested();
         if (code != 0) throw new IOException($"tar failed ({code}) extracting {Path.GetFileName(tar)}");
-    }
-
-    static void Remove(string path)
-    {
-        if (new FileInfo(path).LinkTarget is { }) File.Delete(path);
-        else if (Directory.Exists(path)) Directory.Delete(path, true);
     }
 }
