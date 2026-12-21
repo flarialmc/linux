@@ -119,6 +119,8 @@ internal sealed class XboxAuth : IXboxAuth
 
     // ---- refresh ----
     const string SignInAgain = " Sign in to Xbox Live again in the launcher's Settings > Accounts.";
+    // the token is kept, so Accounts still shows Xbox Live as signed in, with only a Sign out button
+    const string SignOutAndIn = " Sign out of Xbox Live in the launcher's Settings > Accounts, then sign in again.";
     const string Unreachable = "Could not reach Microsoft's sign-in service. Check the internet connection and launch again.";
     static readonly HashSet<string> OAuthErrors = ["invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type",
         "invalid_scope", "access_denied", "interaction_required", "login_required", "consent_required", "server_error", "temporarily_unavailable"];
@@ -157,7 +159,7 @@ internal sealed class XboxAuth : IXboxAuth
                 else
                 {
                     // refused: its cached session must not come back online on a later launch that cannot reach Microsoft
-                    problem = $"Microsoft did not renew the Xbox Live sign-in ({error ?? "no reason given"}).{SignInAgain}";
+                    problem = $"Microsoft did not renew the Xbox Live sign-in ({error ?? "no reason given"}).{SignOutAndIn}";
                     // a sign-in made while this request ran replaced the token: this refusal is not about it, so leave its files
                     if (Json.Field(Paths.MsaToken, "refresh_token") != rt) return new(false, null, null, null, problem);
                     if (!Retire(Paths.DeviceJson))
@@ -182,7 +184,7 @@ internal sealed class XboxAuth : IXboxAuth
             // It stays usable while Microsoft cannot be asked: no answer, an answer that is not a JSON object, server_error or
             // temporarily_unavailable. Any other answer without a new token counts as a refusal.
             if (unanswered && IsComplete(cached, MinTtl)) { Log("msa unreachable, using the cached session"); return Session(cached, rt); }
-            problem ??= "The Xbox Live sign-in could not be renewed." + SignInAgain;
+            problem ??= "The Xbox Live sign-in could not be renewed." + SignOutAndIn;
             SetProblem(problem);
             return new(false, null, rt, null, problem);
         }
@@ -200,7 +202,7 @@ internal sealed class XboxAuth : IXboxAuth
         }
         // never replace a good file with partial data; a still-valid (>=60 s) cache is usable
         if (IsComplete(cached, MinTtl)) return Session(cached, rt);
-        problem ??= "The Xbox Live session could not be prepared." + SignInAgain;
+        problem ??= "The Xbox Live session could not be prepared." + SignOutAndIn;
         SetProblem(problem);
         return new(false, null, rt, null, problem);
     }
@@ -241,7 +243,7 @@ internal sealed class XboxAuth : IXboxAuth
         var detail = string.Join("; ", failures.Distinct().Take(4));
         return "Xbox Live refused part of the sign-in" + (detail.Length > 0 ? $" ({detail})" : "") +
             (missing.Count > 0 ? $", so these were missing: {string.Join(", ", missing.Take(6))}" : "") +
-            ". Check that the computer's clock and time zone are correct." + SignInAgain;
+            ". Check that the computer's clock and time zone are correct." + SignOutAndIn;
     }
 
     // Xbox NotAfter has 7 fractional digits; .NET parses up to 7
