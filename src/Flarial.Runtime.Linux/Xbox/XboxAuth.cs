@@ -119,12 +119,14 @@ internal sealed class XboxAuth : IXboxAuth
 
     // ---- refresh ----
     const string SignInAgain = " Sign in to Xbox Live again in the launcher's Settings > Accounts.";
+    const string Unreachable = "Could not reach Microsoft's sign-in service. Check the internet connection and launch again.";
     static readonly HashSet<string> OAuthErrors = ["invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type",
         "invalid_scope", "access_denied", "interaction_required", "login_required", "consent_required", "server_error", "temporarily_unavailable"];
 
     public async Task<XboxSession> RefreshAsync(CancellationToken ct)
     {
         string? rt = Json.Field(Paths.MsaToken, "refresh_token"), access = null, problem = null;
+        var unanswered = false; // Microsoft could not be asked (network, outage): not a refusal
         // a refused sign-in deleted the token: keep saying why until the user signs in again
         if (string.IsNullOrEmpty(rt)) return new(false, null, null, null, Problem);
         try
@@ -141,6 +143,8 @@ internal sealed class XboxAuth : IXboxAuth
                     // revoked or expired for good (password change, signed out everywhere, long inactivity): retrying can never work.
                     // Its cached session goes too and is never used now, so the next sign-in (maybe another account) cannot pick it up.
                     problem = "Microsoft no longer accepts the saved Xbox Live sign-in (it was revoked or has expired)." + SignInAgain;
+                    // a sign-in made while this request ran replaced the token: it was not refused, so leave it
+                    if (Json.Field(Paths.MsaToken, "refresh_token") != rt) return new(false, null, null, null, problem);
                     if (!(Retire(Paths.MsaToken) & Retire(Paths.DeviceJson)))
                     {
                         Log("could not remove the refused sign-in (token.json or device.json)");
@@ -149,23 +153,27 @@ internal sealed class XboxAuth : IXboxAuth
                     SetProblem(problem);
                     return new(false, null, null, null, problem);
                 }
+                else if (error is "server_error" or "temporarily_unavailable") { unanswered = true; problem = Unreachable; }
                 else problem = $"Microsoft did not renew the Xbox Live sign-in ({error ?? "no reason given"}).{SignInAgain}";
             }
         }
         catch (Exception e) when (!ct.IsCancellationRequested)
         {
             Log("msa refresh transport failure: " + e.GetType().Name);
-            problem = "Could not reach Microsoft's sign-in service. Check the internet connection and launch again.";
+            unanswered = true;
+            problem = Unreachable;
         }
 
-        // a saved session is only used once Microsoft renewed the sign-in it belongs to: a refused or unverified sign-in never goes online
+        var cached = Json.ReadObject(Paths.DeviceJson);
         if (access is null)
         {
+            // invalid_grant and a new sign-in retire device.json, so a cache on disk belongs to this never-refused sign-in.
+            // It stays usable while Microsoft cannot be asked; any refusal keeps the game offline.
+            if (unanswered && IsComplete(cached, MinTtl)) { Log("msa unreachable, using the cached session"); return Session(cached, rt); }
             problem ??= "The Xbox Live sign-in could not be renewed." + SignInAgain;
             SetProblem(problem);
             return new(false, null, rt, null, problem);
         }
-        var cached = Json.ReadObject(Paths.DeviceJson);
         if (IsComplete(cached, ReuseMargin)) return Session(cached, rt);
         try
         {
@@ -278,8 +286,9 @@ internal sealed class XboxAuth : IXboxAuth
             // XErr only, never the body: 2148916233-35 no profile/region, 2148916236-38 age/family, clock skew breaks XSTS
             string? err = null;
             try { err = JsonNode.Parse(text)?["XErr"]?.ToString(); } catch { }
+            if (err is not { Length: > 0 } || !err.All(char.IsAsciiDigit)) err = null; // only a numeric code reaches xbox.log or the user
             Log($"{new Uri(url).Host} HTTP {(int)res.StatusCode} XErr={err}");
-            failures.Add($"{new Uri(url).Host} HTTP {(int)res.StatusCode}" + (err is { Length: > 0 } && err.All(char.IsAsciiDigit) ? " XErr " + err : ""));
+            failures.Add($"{new Uri(url).Host} HTTP {(int)res.StatusCode}" + (err is null ? "" : " XErr " + err));
             return null;
         }
         return JsonNode.Parse(text)?.AsObject();
