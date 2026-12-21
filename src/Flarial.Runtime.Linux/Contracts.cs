@@ -91,7 +91,7 @@ namespace Flarial.Runtime.Linux.Xbox
 
         /// <summary>
         /// Refresh + rotate the refresh token (transport failure keeps the cached token) and (re)build device.json unless >=30 min remain.
-        /// A cached device.json is used only after Microsoft renewed the refresh token in this call or could not be asked (network, outage), never after a refusal. Never throws for network/account problems: returns Online=false with Problem set. A refresh token Microsoft refuses
+        /// A cached device.json is used only after Microsoft renewed the refresh token in this call or could not be asked (network, outage, an answer that is not a JSON object), never after a refusal (which also retires it). Never throws for network/account problems: returns Online=false with Problem set. A refresh token Microsoft refuses
         /// (invalid_grant) is deleted, so the account shows as signed out and the user is asked to sign in again.
         /// </summary>
         Task<XboxSession> RefreshAsync(CancellationToken ct);

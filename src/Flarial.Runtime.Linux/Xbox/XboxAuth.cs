@@ -154,7 +154,18 @@ internal sealed class XboxAuth : IXboxAuth
                     return new(false, null, null, null, problem);
                 }
                 else if (error is "server_error" or "temporarily_unavailable") { unanswered = true; problem = Unreachable; }
-                else problem = $"Microsoft did not renew the Xbox Live sign-in ({error ?? "no reason given"}).{SignInAgain}";
+                else
+                {
+                    // refused: its cached session must not come back online on a later launch that cannot reach Microsoft
+                    problem = $"Microsoft did not renew the Xbox Live sign-in ({error ?? "no reason given"}).{SignInAgain}";
+                    // a sign-in made while this request ran replaced the token: this refusal is not about it, so leave its files
+                    if (Json.Field(Paths.MsaToken, "refresh_token") != rt) return new(false, null, null, null, problem);
+                    if (!Retire(Paths.DeviceJson))
+                    {
+                        Log("could not remove the refused session (device.json)");
+                        problem += " The launcher could not remove the old sign-in from its data folder: check that folder's permissions.";
+                    }
+                }
             }
         }
         catch (Exception e) when (!ct.IsCancellationRequested)
@@ -167,8 +178,9 @@ internal sealed class XboxAuth : IXboxAuth
         var cached = Json.ReadObject(Paths.DeviceJson);
         if (access is null)
         {
-            // invalid_grant and a new sign-in retire device.json, so a cache on disk belongs to this never-refused sign-in.
-            // It stays usable while Microsoft cannot be asked; any refusal keeps the game offline.
+            // a refusal and a new sign-in retire device.json, so a cache on disk belongs to this never-refused sign-in.
+            // It stays usable while Microsoft cannot be asked: no answer, an answer that is not a JSON object, server_error or
+            // temporarily_unavailable. Any other answer without a new token counts as a refusal.
             if (unanswered && IsComplete(cached, MinTtl)) { Log("msa unreachable, using the cached session"); return Session(cached, rt); }
             problem ??= "The Xbox Live sign-in could not be renewed." + SignInAgain;
             SetProblem(problem);
