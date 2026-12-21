@@ -19,6 +19,7 @@ public partial class SettingsAccountsViewModel : ViewModelBase
     [Reactive] bool _xboxSignedIn;
     [Reactive] bool _xboxBusy;
     [Reactive] string _xboxText = "Not signed in";
+    [Reactive] string _xboxProblem = "";
 
     public SettingsGeneralViewModel General { get; }
 
@@ -51,6 +52,7 @@ public partial class SettingsAccountsViewModel : ViewModelBase
             var xb = await Service.GetXboxAsync(default);
             XboxSignedIn = xb.SignedIn;
             XboxText = !xb.SignedIn ? "Not signed in" : xb.Gamertag ?? "Signed in";
+            XboxProblem = xb.Problem ?? "";
         }
         catch { /* backend not ready: keep signed-out state */ }
     }
@@ -129,9 +131,11 @@ public partial class SettingsAccountsViewModel : ViewModelBase
             if (!cts.IsCancellationRequested)
             {
                 await RefreshAsync();
-                _main.NotificationArea.Add(signedIn
-                    ? $"Signed in to Xbox Live as {XboxText}."
-                    : "Xbox Live sign-in didn't finish. The code may have expired, try again.");
+                _main.NotificationArea.Add(!signedIn
+                    ? "Xbox Live sign-in didn't finish. The code may have expired, try again."
+                    : XboxProblem.Length > 0
+                        ? $"Signed in to Xbox Live, but Minecraft cannot sign in online yet: {XboxProblem}"
+                        : $"Signed in to Xbox Live as {XboxText}.");
             }
         }
         catch (OperationCanceledException) { }

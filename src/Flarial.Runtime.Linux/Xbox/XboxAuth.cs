@@ -34,8 +34,28 @@ internal sealed class XboxAuth : IXboxAuth
     static string KeyPath => Path.Combine(Paths.PreauthDir, "device-key.pem");
     static string IdPath => Path.Combine(Paths.PreauthDir, "device-id.txt");
     static string EpochPath => Path.Combine(Paths.PreauthDir, ".account-epoch");
+    static string ProblemPath => Path.Combine(Paths.PreauthDir, "last-problem.txt");
 
     public bool HasToken => Json.Field(Paths.MsaToken, "refresh_token") is { Length: > 0 };
+
+    public string? Problem
+    {
+        get
+        {
+            try { return File.ReadAllText(ProblemPath).Trim() is { Length: > 0 } p ? p : null; }
+            catch { return null; }
+        }
+    }
+
+    static void SetProblem(string? problem)
+    {
+        try
+        {
+            if (problem is null) File.Delete(ProblemPath);
+            else Json.WriteSecret(ProblemPath, problem + "\n");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
     public bool IsOnlineReady => IsComplete(Json.ReadObject(Paths.DeviceJson), MinTtl);
 
     // ---- MSA ----
@@ -69,7 +89,12 @@ internal sealed class XboxAuth : IXboxAuth
             if (e == "authorization_pending") continue;
             if (e == "slow_down") { interval += TimeSpan.FromSeconds(5); continue; }
             if (e is not null) { Log("device code failed: " + e); return false; }
-            if (t["refresh_token"]?.GetValue<string>() is { Length: > 0 } rt) { SaveToken(rt); return true; }
+            if (t["refresh_token"]?.GetValue<string>() is { Length: > 0 } rt)
+            {
+                // a new sign-in (possibly another account) must never reuse the previous account's cached session
+                if (!Retire(Paths.DeviceJson)) { Log("could not remove the previous Xbox Live session (device.json)"); return false; }
+                SaveToken(rt); SetProblem(null); return true;
+            }
         }
         return false;
     }
@@ -77,48 +102,126 @@ internal sealed class XboxAuth : IXboxAuth
     static void SaveToken(string rt) =>
         Json.WriteSecret(Paths.MsaToken, new JsonObject { ["refresh_token"] = rt, ["obtained"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds() }.ToJsonString(new() { WriteIndented = true }) + "\n");
 
+    /// <summary>Makes a saved sign-in file unusable: deleted, or else atomically replaced by an empty object. False if neither worked.</summary>
+    static bool Retire(string path)
+    {
+        try { File.Delete(path); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        if (!File.Exists(path)) return true;
+        try { Json.WriteSecret(path, "{}\n"); return true; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    }
+
     public Task SignOutAsync()
     {
-        foreach (var f in new[] { Paths.MsaToken, Paths.DeviceJson }) try { File.Delete(f); } catch { }
+        foreach (var f in new[] { Paths.MsaToken, Paths.DeviceJson, ProblemPath }) try { File.Delete(f); } catch { }
         return Task.CompletedTask;
     }
 
     // ---- refresh ----
+    const string SignInAgain = " Sign in to Xbox Live again in the launcher's Settings > Accounts.";
+    static readonly HashSet<string> OAuthErrors = ["invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type",
+        "invalid_scope", "access_denied", "interaction_required", "login_required", "consent_required", "server_error", "temporarily_unavailable"];
+
     public async Task<XboxSession> RefreshAsync(CancellationToken ct)
     {
-        string? rt = Json.Field(Paths.MsaToken, "refresh_token"), access = null;
-        if (string.IsNullOrEmpty(rt)) return new(false, null, null, null);
+        string? rt = Json.Field(Paths.MsaToken, "refresh_token"), access = null, problem = null;
+        // a refused sign-in deleted the token: keep saying why until the user signs in again
+        if (string.IsNullOrEmpty(rt)) return new(false, null, null, null, Problem);
         try
         {
             var t = await PostForm(TokenUrl, new() { ["client_id"] = ClientId, ["scope"] = Scope, ["grant_type"] = "refresh_token", ["refresh_token"] = rt }, ct);
             if (t["refresh_token"]?.GetValue<string>() is { Length: > 0 } fresh) { rt = fresh; SaveToken(fresh); access = t["access_token"]?.GetValue<string>(); }
-            else Log("msa refresh rejected: " + t["error"]);
+            else
+            {
+                // only a known OAuth error code is repeated to the user; anything else in the response is not
+                var error = t["error"] is JsonValue v && v.TryGetValue<string>(out var s) && OAuthErrors.Contains(s) ? s : null;
+                Log("msa refresh rejected: " + (error ?? "unrecognized response"));
+                if (error == "invalid_grant")
+                {
+                    // revoked or expired for good (password change, signed out everywhere, long inactivity): retrying can never work.
+                    // Its cached session goes too and is never used now, so the next sign-in (maybe another account) cannot pick it up.
+                    problem = "Microsoft no longer accepts the saved Xbox Live sign-in (it was revoked or has expired)." + SignInAgain;
+                    if (!(Retire(Paths.MsaToken) & Retire(Paths.DeviceJson)))
+                    {
+                        Log("could not remove the refused sign-in (token.json or device.json)");
+                        problem += " The launcher could not remove the old sign-in from its data folder: check that folder's permissions.";
+                    }
+                    SetProblem(problem);
+                    return new(false, null, null, null, problem);
+                }
+                else problem = $"Microsoft did not renew the Xbox Live sign-in ({error ?? "no reason given"}).{SignInAgain}";
+            }
         }
-        catch (Exception e) when (e is not OperationCanceledException) { Log("msa refresh transport failure: " + e.GetType().Name); }
+        catch (Exception e) when (!ct.IsCancellationRequested)
+        {
+            Log("msa refresh transport failure: " + e.GetType().Name);
+            problem = "Could not reach Microsoft's sign-in service. Check the internet connection and launch again.";
+        }
 
+        // a saved session is only used once Microsoft renewed the sign-in it belongs to: a refused or unverified sign-in never goes online
+        if (access is null)
+        {
+            problem ??= "The Xbox Live sign-in could not be renewed." + SignInAgain;
+            SetProblem(problem);
+            return new(false, null, rt, null, problem);
+        }
         var cached = Json.ReadObject(Paths.DeviceJson);
         if (IsComplete(cached, ReuseMargin)) return Session(cached, rt);
-        if (access is not null)
+        try
         {
-            try { if (await BuildDeviceJson(access, ct) is { } built) return Session(built, rt); }
-            catch (Exception e) when (e is not OperationCanceledException) { Log("xbl chain failed: " + e.GetType().Name + " " + e.Message); }
+            var (built, why) = await BuildDeviceJson(access, ct);
+            if (built is not null) return Session(built, rt);
+            problem = why;
+        }
+        catch (Exception e) when (!ct.IsCancellationRequested)
+        {
+            Log("xbl chain failed: " + e.GetType().Name + " " + e.Message);
+            problem = "Could not reach Xbox Live. Check the internet connection and launch again.";
         }
         // never replace a good file with partial data; a still-valid (>=60 s) cache is usable
-        return Session(IsComplete(cached, MinTtl) ? cached : null, rt);
+        if (IsComplete(cached, MinTtl)) return Session(cached, rt);
+        problem ??= "The Xbox Live session could not be prepared." + SignInAgain;
+        SetProblem(problem);
+        return new(false, null, rt, null, problem);
     }
 
-    static XboxSession Session(JsonObject? dev, string? rt) =>
-        dev is null ? new(false, null, rt, null) : new(true, Paths.DeviceJson, rt, dev["xbl_gamertag"]?.GetValue<string>());
+    /// <summary>An online session: whatever went wrong before is over.</summary>
+    static XboxSession Session(JsonObject dev, string? rt)
+    {
+        SetProblem(null);
+        return new(true, Paths.DeviceJson, rt, dev["xbl_gamertag"]?.GetValue<string>());
+    }
 
     /// <summary>All required fields present and every expiry more than minTtl seconds away.</summary>
-    static bool IsComplete(JsonObject o, int minTtl)
+    static bool IsComplete(JsonObject o, int minTtl) => Missing(o, minTtl).Count == 0;
+
+    /// <summary>Names of the required fields that are absent or expire within minTtl seconds (field names only, never values).</summary>
+    static List<string> Missing(JsonObject o, int minTtl)
     {
+        List<string> missing = [];
         foreach (var (tok, exp) in Required)
         {
-            if (o[tok] is not JsonValue v || !v.TryGetValue<string>(out var s) || s.Length == 0) return false;
-            if (exp is not null && (ParseExpiry(o[exp]) is not { } at || at <= DateTimeOffset.UtcNow.AddSeconds(minTtl))) return false;
+            if (o[tok] is not JsonValue v || !v.TryGetValue<string>(out var s) || s.Length == 0) missing.Add(tok);
+            else if (exp is not null && (ParseExpiry(o[exp]) is not { } at || at <= DateTimeOffset.UtcNow.AddSeconds(minTtl))) missing.Add(exp);
         }
-        return true;
+        return missing;
+    }
+
+    /// <summary>
+    /// What to tell the user when the chain ended incomplete. Xbox answers account problems with an XErr code; the known ones
+    /// get their own advice. failures holds "host HTTP status [XErr n]" only.
+    /// </summary>
+    internal static string Explain(IReadOnlyList<string> failures, IReadOnlyList<string> missing)
+    {
+        static bool Has(IReadOnlyList<string> f, string code) => f.Any(x => x.EndsWith("XErr " + code, StringComparison.Ordinal));
+        if (Has(failures, "2148916233")) return "This Microsoft account has no Xbox profile yet. Sign in once at https://www.xbox.com to create one, then launch again.";
+        if (Has(failures, "2148916235")) return "Xbox Live is not available in this Microsoft account's country or region.";
+        if (Has(failures, "2148916236") || Has(failures, "2148916237")) return "This Microsoft account must complete adult verification before it can use Xbox Live. Sign in at https://account.xbox.com to finish it.";
+        if (Has(failures, "2148916238")) return "This is a child account: an adult has to add it to a Microsoft family at https://account.microsoft.com/family before it can sign in to Xbox Live here.";
+        var detail = string.Join("; ", failures.Distinct().Take(4));
+        return "Xbox Live refused part of the sign-in" + (detail.Length > 0 ? $" ({detail})" : "") +
+            (missing.Count > 0 ? $", so these were missing: {string.Join(", ", missing.Take(6))}" : "") +
+            ". Check that the computer's clock and time zone are correct." + SignInAgain;
     }
 
     // Xbox NotAfter has 7 fractional digits; .NET parses up to 7
@@ -158,7 +261,7 @@ internal sealed class XboxAuth : IXboxAuth
         return Convert.ToBase64String([.. ver, .. tsb, .. sig]);
     }
 
-    static async Task<JsonObject?> Post(ECDsa key, string url, JsonObject body, CancellationToken ct)
+    static async Task<JsonObject?> Post(ECDsa key, string url, JsonObject body, List<string> failures, CancellationToken ct)
     {
         var bytes = Encoding.UTF8.GetBytes(body.ToJsonString());
         using var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = new ByteArrayContent(bytes) };
@@ -176,13 +279,15 @@ internal sealed class XboxAuth : IXboxAuth
             string? err = null;
             try { err = JsonNode.Parse(text)?["XErr"]?.ToString(); } catch { }
             Log($"{new Uri(url).Host} HTTP {(int)res.StatusCode} XErr={err}");
+            failures.Add($"{new Uri(url).Host} HTTP {(int)res.StatusCode}" + (err is { Length: > 0 } && err.All(char.IsAsciiDigit) ? " XErr " + err : ""));
             return null;
         }
         return JsonNode.Parse(text)?.AsObject();
     }
 
-    static async Task<JsonObject?> BuildDeviceJson(string access, CancellationToken ct)
+    static async Task<(JsonObject? Built, string? Problem)> BuildDeviceJson(string access, CancellationToken ct)
     {
+        List<string> failures = [];
         Directory.CreateDirectory(Paths.PreauthDir);
         var (key, deviceId) = DeviceIdentity();
         using var _ = key;
@@ -194,37 +299,40 @@ internal sealed class XboxAuth : IXboxAuth
         {
             ["RelyingParty"] = "http://auth.xboxlive.com", ["TokenType"] = "JWT",
             ["Properties"] = new JsonObject { ["AuthMethod"] = "ProofOfPossession", ["Id"] = deviceId, ["DeviceType"] = "Win32", ["Version"] = "10.0.22631", ["ProofKey"] = Proof() },
-        }, ct);
+        }, failures, ct);
         var deviceToken = dev?["Token"]?.GetValue<string>();
-        if (deviceToken is null) return null;
+        if (deviceToken is null) return (null, Explain(failures, ["device_token"]));
 
         var user = await Post(key, "https://user.auth.xboxlive.com/user/authenticate", new()
         {
             ["RelyingParty"] = "http://auth.xboxlive.com", ["TokenType"] = "JWT",
             ["Properties"] = new JsonObject { ["AuthMethod"] = "RPS", ["SiteName"] = "user.auth.xboxlive.com", ["RpsTicket"] = "t=" + access },
-        }, ct);
+        }, failures, ct);
         var userToken = user?["Token"]?.GetValue<string>();
-        if (userToken is null) return null;
+        if (userToken is null) return (null, Explain(failures, ["user_token"]));
 
-        Task<JsonObject?> Xsts(string rp, bool deviceBound)
+        Task<JsonObject?> Xsts(string rp, bool deviceBound, List<string> sink)
         {
             var props = new JsonObject { ["SandboxId"] = "RETAIL", ["UserTokens"] = new JsonArray(userToken) };
             if (deviceBound) { props["DeviceToken"] = deviceToken; props["ProofKey"] = Proof(); }
-            return Post(key, "https://xsts.auth.xboxlive.com/xsts/authorize", new() { ["RelyingParty"] = rp, ["TokenType"] = "JWT", ["Properties"] = props }, ct);
+            return Post(key, "https://xsts.auth.xboxlive.com/xsts/authorize", new() { ["RelyingParty"] = rp, ["TokenType"] = "JWT", ["Properties"] = props }, sink, ct);
         }
 
         // SISU first (only it returns modern gamertag claims), then device-bound XSTS, then plain XSTS (#149: some accounts get 403 from SISU)
-        async Task<JsonObject?> Authorize(string rp)
+        // a refusal that a fallback recovered from says nothing about the account: only a failed authorization reports its attempts
+        async Task<JsonObject?> Authorize(string rp, bool optional = false)
         {
+            List<string> tried = [];
             var sisu = await Post(key, "https://sisu.xboxlive.com/authorize", new()
             {
                 ["AccessToken"] = "t=" + access, ["AppId"] = ClientId, ["deviceToken"] = deviceToken, ["Sandbox"] = "RETAIL",
                 ["UseModernGamertag"] = true, ["SiteName"] = "user.auth.xboxlive.com", ["RelyingParty"] = rp,
                 ["OfferTermsAcceptance"] = true, ["AcceptOffers"] = true, ["ProofKey"] = Proof(),
-            }, ct);
+            }, tried, ct);
             if (sisu?["AuthorizationToken"] is JsonObject a && a["Token"] is not null) return a;
             foreach (var bound in new[] { true, false })
-                if (await Xsts(rp, bound) is { } x && x["Token"] is not null) return x;
+                if (await Xsts(rp, bound, tried) is { } x && x["Token"] is not null) return x;
+            if (!optional) failures.AddRange(tried);
             return null;
         }
 
@@ -232,14 +340,14 @@ internal sealed class XboxAuth : IXboxAuth
         static string? Exp(JsonObject? o) => o?["NotAfter"]?.GetValue<string>();
         static string? Tok(JsonObject? o) => o?["Token"]?.GetValue<string>();
 
-        var ach = await Xsts("http://xboxlive.com", false);
+        var ach = await Xsts("http://xboxlive.com", false, []); // optional: its refusal is not a sign-in failure
         var xbl = await Authorize("http://xboxlive.com");
         var claims = xbl?["DisplayClaims"]?["xui"]?[0]?.AsObject();
         const string pfRp = "https://b980a380.minecraft.playfabapi.com/", mpRp = "https://multiplayer.minecraft.net/", realmsRp = "https://pocket.realms.minecraft.net/", licRp = "http://licensing.xboxlive.com";
         var pf = await Authorize(pfRp);
         var mp = await Authorize(mpRp);
         var realms = await Authorize(realmsRp);
-        var lic = await Authorize(licRp);
+        var lic = await Authorize(licRp, optional: true); // not required: its refusal is not why a sign-in failed
 
         string? Claim(string n) => claims?[n]?.GetValue<string>();
         // BCRYPT_ECCPRIVATE_BLOB: magic 'ECS2' LE | 32 LE | X | Y | d (big-endian)
@@ -278,9 +386,13 @@ internal sealed class XboxAuth : IXboxAuth
         foreach (var f in EpochFields)
             if (ParseExpiry(o[f + "_expiry"]) is { } d) o[f + "_expiry_epoch"] = d.ToUnixTimeSeconds().ToString();
 
-        if (!IsComplete(o, MinTtl)) { Log("xbl chain incomplete; keeping existing device.json"); return null; }
+        if (Missing(o, MinTtl) is { Count: > 0 } missing)
+        {
+            Log("xbl chain incomplete (" + string.Join(", ", missing) + "); keeping existing device.json");
+            return (null, Explain(failures, missing));
+        }
         Json.WriteSecret(Paths.DeviceJson, o.ToJsonString(new() { WriteIndented = true }));
-        return o;
+        return (o, null);
     }
 
     // space-separated sorted unique uint list (accepts string or array claim)

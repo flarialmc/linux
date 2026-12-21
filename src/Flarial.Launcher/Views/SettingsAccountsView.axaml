@@ -95,6 +95,8 @@
             <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="2">
                 <TextBlock Text="{Binding XboxText}" FontSize="20" TextWrapping="Wrap"/>
                 <TextBlock Text="In-game online sign in" FontSize="14" Opacity="0.6"/>
+                <TextBlock Text="{Binding XboxProblem}" FontSize="14" Foreground="#FF6B6B" TextWrapping="Wrap" Margin="0,4,12,0"
+                           IsVisible="{Binding XboxProblem, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
             </StackPanel>
             <VisualLayerManager Grid.Column="1" VerticalAlignment="Top">
                 <spotlightDecorator:SpotlightDecorator SpotlightColor="#9f9f9f" SpotlightRadius="120">

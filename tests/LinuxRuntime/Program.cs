@@ -4,6 +4,7 @@ using System.Text;
 using Flarial.Runtime.Linux;
 using Flarial.Runtime.Linux.Engine;
 using Flarial.Runtime.Linux.Launch;
+using Flarial.Runtime.Linux.Xbox;
 using Flarial.Runtime.Linux.Xodus;
 
 [assembly: System.Runtime.Versioning.SupportedOSPlatform("linux")]
@@ -113,6 +114,12 @@ try
     var xodus = new XodusClient();
     Check(XodusClient.ParseProgress("Downloading ntfs...  500 MB/  1 GB  15 MB/s [##--] 50%") == 0.5, "NTFS phase is aggregate progress");
     Check(XodusClient.ParseProgress("Downloading file  1 MiB/  2 MiB [##--] 50%") is null, "individual files never drive progress");
+    Check(XboxAuth.Explain(["sisu.xboxlive.com HTTP 403", "xsts.auth.xboxlive.com HTTP 401 XErr 2148916238"], ["mp_token"]).Contains("child account"),
+        "a known Xbox account error gets its own advice");
+    Check(XboxAuth.Explain(["xsts.auth.xboxlive.com HTTP 401 XErr 2148916233"], ["xbl_token"]).Contains("no Xbox profile"), "missing Xbox profile is named");
+    var unknownXbox = XboxAuth.Explain(["sisu.xboxlive.com HTTP 403", "xsts.auth.xboxlive.com HTTP 400"], ["realms_token"]);
+    Check(unknownXbox.Contains("HTTP 400") && unknownXbox.Contains("realms_token") && unknownXbox.Contains("Sign in to Xbox Live again"),
+        "an unknown Xbox refusal says which step failed and what to do");
     string Dir(string name) => Path.Combine(root, name);
     string[] Attempts(string name) => File.ReadAllLines(Path.Combine(Dir(name), "attempts"));
     var progress = new Recorder();

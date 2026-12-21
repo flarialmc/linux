@@ -18,8 +18,8 @@ sealed class LinuxAccountsService : IAccountsService
 
     public Task<XboxStatus> GetXboxAsync(CancellationToken ct)
     {
-        var (s, o, g) = LinuxAccounts.GetXbox();
-        return Task.FromResult(new XboxStatus(s, o, g));
+        var (s, o, g, p) = LinuxAccounts.GetXbox();
+        return Task.FromResult(new XboxStatus(s, o, g, p));
     }
 
     public async Task<XboxDeviceCode> BeginXboxDeviceCodeAsync(CancellationToken ct)

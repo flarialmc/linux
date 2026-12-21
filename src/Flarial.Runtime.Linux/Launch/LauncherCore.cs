@@ -49,6 +49,8 @@ sealed class LauncherCore(IEngine engine, IXodus xodus, IPrefix prefix, IXboxAut
 
     static int s_launching;
 
+    public string? LastXboxProblem { get; private set; }
+
     async Task<uint?> LaunchCoreAsync(string gameDir, LaunchSettings settings, CancellationToken ct)
     {
         if (LaunchLog.TakeFresh()) LaunchLog.Phase("LaunchAsync entered " + gameDir); else LaunchLog.Begin("launch " + gameDir);
@@ -58,6 +60,7 @@ sealed class LauncherCore(IEngine engine, IXodus xodus, IPrefix prefix, IXboxAut
             await KillAsync(ct);
             LaunchLog.Phase(ProcScan.PrefixPids().Count is var left and > 0 ? $"stale cleanup incomplete: {left} process(es) remain" : "stale cleanup done");
         }
+        LastXboxProblem = null;
         await xodus.EnsureInstalledAsync(null, ct);
         ReadyGate.Start();
         var mlog = Path.Combine(Paths.Logs, "minecraft.log");
@@ -91,7 +94,7 @@ sealed class LauncherCore(IEngine engine, IXodus xodus, IPrefix prefix, IXboxAut
         {
             try { return await xbox.RefreshAsync(ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch { return new XboxSession(false, null, null, null); }
+            catch (Exception e) { return new XboxSession(false, null, null, null, $"The Xbox Live session could not be prepared ({e.GetType().Name})."); }
         }, ct);
         var umuEntry = Paths.UmuRun;
         var prep = Task.Run(async () =>
@@ -105,9 +108,16 @@ sealed class LauncherCore(IEngine engine, IXodus xodus, IPrefix prefix, IXboxAut
         {
             await Task.WhenAll(xboxTask, prep);
             var session = await xboxTask;
+            LastXboxProblem = session.Online ? null : session.Problem;
+            var xboxState = session.Online ? "session ready"
+                : session.Problem is { } problem ? "no session, Minecraft starts signed out: " + problem
+                : "not signed in to Xbox Live in the launcher, Minecraft starts signed out";
+            LaunchLog.Phase("xbox live: " + xboxState);
             await LaunchLog.Time($"set refresh token (online={session.Online})", prefix.SetRefreshTokenAsync(session.RefreshToken, ct));
             static string Quote(string value) => "'" + value.Replace("'", "'\\''") + "'";
             var go = $"export FLARIAL_UMU_RUN={Quote(umuEntry)}\n" + (session.Online && session.DeviceJsonPath is { } dj ? $"export WINEGDK_PREAUTH_DEVICE={Quote("Z:" + dj.Replace('/', '\\'))}\n" : "unset WINEGDK_PREAUTH_DEVICE\n");
+            // the wrapper's stdout is minecraft.log, the log players attach: "Drowned" alone never says why the game is signed out
+            go += $"printf '%s\\n' {Quote("[Flarial launcher] Xbox Live: " + xboxState.TrimEnd('.') + (session.Online ? "" : ". Under Linux, Minecraft's own Sign In button cannot sign in and ends at \"Error Code: Drowned\"."))}\n";
             File.WriteAllText(goFile + ".tmp", go); File.Move(goFile + ".tmp", goFile, true);
             LaunchLog.Phase("go file written (session + umu entry)");
             if (chain is null) { chain = Start(session); LaunchLog.Phase("xodus-cli run started (decrypt + licence check, then wrapper, then umu)"); }

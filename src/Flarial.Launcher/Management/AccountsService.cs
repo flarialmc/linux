@@ -7,8 +7,8 @@ namespace Flarial.Launcher.Management;
 /// <summary>Microsoft account used by xodus (game download/license). Gamertag/Email may be null.</summary>
 public sealed record MicrosoftAccountStatus(bool SignedIn, string? Gamertag, string? Email);
 
-/// <summary>Xbox Live in-game sign-in (device-code MSA login). OnlineReady = device.json usable.</summary>
-public sealed record XboxStatus(bool SignedIn, bool OnlineReady, string? Gamertag);
+/// <summary>Xbox Live in-game sign-in (device-code MSA login). OnlineReady = device.json usable. Problem = why Minecraft cannot sign in online.</summary>
+public sealed record XboxStatus(bool SignedIn, bool OnlineReady, string? Gamertag, string? Problem = null);
 
 public sealed record XboxDeviceCode(string UserCode, string VerificationUri, TimeSpan ExpiresIn);
 
