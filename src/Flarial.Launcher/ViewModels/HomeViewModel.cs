@@ -170,6 +170,8 @@ public sealed partial class HomeViewModel : ViewModelBase, IProgress<int>
         {
             IsLaunching = false;
             LauncherStatus = "Ready!";
+            // a launch can find the Xbox Live sign-in refused (and drop it): show that on the Accounts page without a restart
+            _ = _mainWindowViewModel.SettingsViewModel.SettingsAccountsViewModel.RefreshAsync();
         }
     }
 

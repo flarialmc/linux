@@ -19,8 +19,11 @@ namespace Flarial.Runtime.Linux
 
     internal sealed record DeviceCode(string UserCode, string VerificationUri, string DeviceCodeValue, TimeSpan ExpiresIn, TimeSpan Interval);
 
-    /// <summary>Result of a per-launch refresh. Online = device.json complete (set WINEGDK_PREAUTH_DEVICE); RefreshToken goes into the prefix registry.</summary>
-    internal sealed record XboxSession(bool Online, string? DeviceJsonPath, string? RefreshToken, string? Gamertag);
+    /// <summary>
+    /// Result of a per-launch refresh. Online = device.json complete (set WINEGDK_PREAUTH_DEVICE); RefreshToken goes into the prefix registry.
+    /// Problem = why a linked Xbox Live account has no session (plain language, never a credential); null when online or never linked.
+    /// </summary>
+    internal sealed record XboxSession(bool Online, string? DeviceJsonPath, string? RefreshToken, string? Gamertag, string? Problem = null);
 
     internal sealed record LaunchSettings(string CustomEnv, bool RayTracing, bool Diagnostics)
     {
@@ -75,6 +78,9 @@ namespace Flarial.Runtime.Linux.Xbox
     {
         bool HasToken { get; }
 
+        /// <summary>Why the last refresh left a linked account without an online session (kept until the next success, sign-in or sign-out). Never a credential.</summary>
+        string? Problem { get; }
+
         /// <summary>device.json present, complete and not expiring within 60 s.</summary>
         bool IsOnlineReady { get; }
 
@@ -83,7 +89,11 @@ namespace Flarial.Runtime.Linux.Xbox
         /// <summary>Polls until the code is entered (true, token saved to Paths.MsaToken 0600), expired/denied (false) or cancelled.</summary>
         Task<bool> PollDeviceCodeAsync(DeviceCode code, CancellationToken ct);
 
-        /// <summary>Refresh + rotate the refresh token (transport failure keeps the cached token) and (re)build device.json unless >=30 min remain. Never throws for network/account problems: returns Online=false.</summary>
+        /// <summary>
+        /// Refresh + rotate the refresh token (transport failure keeps the cached token) and (re)build device.json unless >=30 min remain.
+        /// A cached device.json is used only after Microsoft renewed the refresh token in this call or could not be asked (network, outage, an answer that is not a JSON object), never after a refusal (which also retires it). Never throws for network/account problems: returns Online=false with Problem set. A refresh token Microsoft refuses
+        /// (invalid_grant) is deleted, so the account shows as signed out and the user is asked to sign in again.
+        /// </summary>
         Task<XboxSession> RefreshAsync(CancellationToken ct);
 
         /// <summary>Delete token + device.json; keep device-key.pem / device-id.txt.</summary>
@@ -146,6 +156,9 @@ namespace Flarial.Runtime.Linux.Launch
         /// <summary>Host pid of a process whose environ has WINEPREFIX=Paths.Prefix and cmdline Minecraft.Windows.exe.</summary>
         uint? FindGamePid();
         bool IsRunning { get; }
+
+        /// <summary>Set by the last LaunchAsync when a linked Xbox Live account got no session, so Minecraft starts signed out; null otherwise.</summary>
+        string? LastXboxProblem { get; }
 
         /// <summary>wineserver -k with engine wine + WINEPREFIX, then SIGKILL stragglers.</summary>
         Task KillAsync(CancellationToken ct);

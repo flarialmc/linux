@@ -254,7 +254,12 @@ public sealed class LinuxGameService : IGameService
             var log = Path.Combine(Paths.Logs, "minecraft.log");
             var logStart = File.Exists(log) ? new FileInfo(log).Length : 0;
             var pid = Core.LaunchAsync(dir, LaunchSettings.Current, CancellationToken.None).GetAwaiter().GetResult();
-            if (pid is { }) LastLaunchUtc = DateTime.UtcNow;
+            if (pid is { })
+            {
+                LastLaunchUtc = DateTime.UtcNow;
+                if (Core.LastXboxProblem is { } xbox)
+                    LinuxPlatform.Notify?.Invoke("Minecraft started signed out of Xbox Live, so its Sign In button will end at \"Error Code: Drowned\". " + xbox);
+            }
             else LinuxPlatform.Notify?.Invoke(LaunchError(log, logStart) ?? $"Minecraft did not start. Check {log} and launch.log for this attempt.");
             Raise();
             return pid;

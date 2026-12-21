@@ -28,8 +28,9 @@ public static class LinuxAccounts
         await Backend.Xodus.LogoutAsync(ct);
     }
 
-    public static (bool SignedIn, bool OnlineReady, string? Gamertag) GetXbox() =>
-        (Backend.Xbox.HasToken, Backend.Xbox.IsOnlineReady, Json.Field(Paths.DeviceJson, "xbl_gamertag"));
+    /// <summary>Problem: why a linked account has no in-game session (or was signed out by Microsoft); null when fine.</summary>
+    public static (bool SignedIn, bool OnlineReady, string? Gamertag, string? Problem) GetXbox() =>
+        (Backend.Xbox.HasToken, Backend.Xbox.IsOnlineReady, Json.Field(Paths.DeviceJson, "xbl_gamertag"), Backend.Xbox.Problem);
 
     public static async Task<(string UserCode, string Uri, TimeSpan ExpiresIn)> BeginXboxAsync(CancellationToken ct)
     {
