@@ -132,6 +132,25 @@ public sealed partial class HomeViewModel : ViewModelBase, IProgress<int>
                 return;
             }
 
+            // The sign-in at startup can fail on a bad connection, and these clients refuse to load without an account.
+            var general = _mainWindowViewModel.SettingsViewModel.SettingsGeneralViewModel;
+            if (!release && !general.HasBetaAccess)
+            {
+                LauncherStatus = "Authenticating...";
+                try { await general.LoginAsync(); }
+                catch (Exception)
+                {
+                    general.LoginAvailable = true;
+                    _mainWindowViewModel.NotificationArea.Add("Could not reach Flarial to sign in. Check your connection and try again.");
+                    return;
+                }
+                if (!general.HasBetaAccess)
+                {
+                    await (alphaV3 ? ClientAlphaV3AccessDialog._.ShowAsync() : ClientUpdateFailureDialog._.ShowAsync());
+                    return;
+                }
+            }
+
             // verify/download the client DLL while the game starts: injection happens seconds later and waits for it
             LauncherStatus = "Launching...";
             var prepared = Task.Run(async () =>

@@ -47,10 +47,16 @@ sealed class InjectorCore(IEngine engine) : IInjectorCore
 
     static readonly System.Text.RegularExpressions.Regex Swapchain = new(@"dxgi_vk_swap_chain_init: Creating swapchain \((\d+) x (\d+)\)", System.Text.RegularExpressions.RegexOptions.Compiled);
 
+    // Minecraft 1.26.71 creates menu_load_lock 2 to 3 s after its window, and injecting in between hangs it on a blank window.
+    static readonly TimeSpan s_lockGrace = TimeSpan.FromSeconds(30);
+
+    /// <summary><paramref name="window"/> is how long the game's window has existed, null while there is none.</summary>
+    internal static bool WindowIsReady(string mode, bool lockSeen, TimeSpan? window) => window is { } age && (mode == "swapchain" || (!lockSeen && age >= s_lockGrace));
+
     /// <summary>
     /// Windows launcher parity: inject once the game's main menu has loaded (menu_load_lock deleted, see ReadyGate), no fixed delay.
-    /// Fallback when the game never creates that file: the first real (&gt;100x100) vkd3d swapchain, the Linux equivalent of the
-    /// "window is visible" check the Windows launcher uses for sideloaded installs. <paramref name="cap"/> is the most we wait
+    /// Fallback when the game does not create that file within <see cref="s_lockGrace"/> of its first real (&gt;100x100) vkd3d swapchain, the Linux
+    /// equivalent of the "window is visible" check the Windows launcher uses for sideloaded installs. <paramref name="cap"/> is the most we wait
     /// (no signal by then: inject anyway). False = game died.
     /// </summary>
     static async Task<bool> WaitReady(int pid, TimeSpan cap, CancellationToken ct)
@@ -59,12 +65,12 @@ sealed class InjectorCore(IEngine engine) : IInjectorCore
         if (cap <= TimeSpan.Zero || mode == "none") return ProcScan.Alive(pid) && !WinedbgRunning();
         var log = Path.Combine(Paths.Logs, "minecraft.log");
         var pos = LaunchLog.GameLogOffset;
-        var end = DateTime.UtcNow + cap; var tail = ""; var swapchain = false;
+        var end = DateTime.UtcNow + cap; var tail = ""; DateTime? window = null;
         while (true)
         {
             if (!ProcScan.Alive(pid) || WinedbgRunning()) return false;
             if (mode == "menu" && ReadyGate.Deleted) { LaunchLog.Phase("ready: menu_load_lock deleted (main menu loaded)"); break; }
-            if (!swapchain && pos >= 0)
+            if (window is null && pos >= 0)
                 try
                 {
                     using var f = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
@@ -74,11 +80,11 @@ sealed class InjectorCore(IEngine engine) : IInjectorCore
                     var nl = text.LastIndexOf('\n');
                     pos = f.Length; tail = nl >= 0 ? text[(nl + 1)..] : text; // keep a partial last line for the next read
                     foreach (System.Text.RegularExpressions.Match m in Swapchain.Matches(text))
-                        if (int.Parse(m.Groups[1].Value) > 100 && int.Parse(m.Groups[2].Value) > 100) { swapchain = true; LaunchLog.Phase($"swapchain {m.Groups[1]}x{m.Groups[2]} (window exists)"); break; }
+                        if (int.Parse(m.Groups[1].Value) > 100 && int.Parse(m.Groups[2].Value) > 100) { window = DateTime.UtcNow; LaunchLog.Phase($"swapchain {m.Groups[1]}x{m.Groups[2]} (window exists)"); break; }
                 }
                 catch { }
             // the game does not use menu_load_lock (never created): the window is the signal
-            if (swapchain && (mode == "swapchain" || !ReadyGate.Seen)) { LaunchLog.Phase("ready: window visible, no menu_load_lock"); break; }
+            if (WindowIsReady(mode, ReadyGate.Seen, DateTime.UtcNow - window)) { LaunchLog.Phase("ready: window visible, no menu_load_lock"); break; }
             if (DateTime.UtcNow >= end) { LaunchLog.Phase("no ready signal within the wait cap, injecting anyway"); break; }
             await Task.Delay(50, ct);
         }

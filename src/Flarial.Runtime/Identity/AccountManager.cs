@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics.CodeAnalysis;
+using System.Net;
 using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
@@ -34,7 +35,8 @@ public static class AccountManager
             request.Headers.Authorization = new("Bearer", accessToken);
 
             using var response = await HttpService.SendAsync(request);
-            if (!response.IsSuccessStatusCode) return null;
+            if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden) return null;
+            response.EnsureSuccessStatusCode();
 
             using var stream = await response.Content.ReadAsStreamAsync();
             using var document = await JsonDocument.ParseAsync(stream);
@@ -56,7 +58,6 @@ public static class AccountManager
                 HasFlarialPlus = flarialPlus.GetProperty("active").GetBoolean(),
             });
         }
-        catch { _ = LogoutAsync(); throw; }
         finally { s_semaphore.Release(); }
     }
 
