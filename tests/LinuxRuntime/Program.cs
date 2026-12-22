@@ -176,6 +176,28 @@ try
     var unknownXbox = XboxAuth.Explain(["sisu.xboxlive.com HTTP 403", "xsts.auth.xboxlive.com HTTP 400"], ["realms_token"]);
     Check(unknownXbox.Contains("HTTP 400") && unknownXbox.Contains("realms_token") && unknownXbox.Contains("Sign out of Xbox Live"),
         "an unknown Xbox refusal says which step failed and what to do");
+    Func<CancellationToken, Task<string>> hangs = async ct => { await Task.Delay(Timeout.Infinite, ct); return ""; };
+    Func<CancellationToken, Task<string>> fails = _ => Task.FromException<string>(new HttpRequestException("reset"));
+    var extraAttempts = 0;
+    Check(await DeviceAuth.FirstSuccessAsync([_ => Task.FromResult("token"), _ => { extraAttempts++; return Task.FromResult("extra"); }],
+        TimeSpan.FromSeconds(5), stop.Token) == "token" && extraAttempts == 0, "a healthy Xbox device server gets the only request");
+    Check(await DeviceAuth.FirstSuccessAsync([hangs, fails, hangs, _ => Task.FromResult("token")], TimeSpan.FromMilliseconds(20), stop.Token)
+        .WaitAsync(TimeSpan.FromSeconds(10)) == "token", "hung and failing Xbox device servers do not block a healthy one");
+    try { await DeviceAuth.FirstSuccessAsync([fails, fails], TimeSpan.FromMilliseconds(20), stop.Token); throw new Exception("failed servers reported success"); }
+    catch (AggregateException e) { Check(e.InnerExceptions.Count == 2, "every failed Xbox device server is reported"); }
+    using (var cancelled = new CancellationTokenSource(50))
+        try { await DeviceAuth.FirstSuccessAsync([hangs], TimeSpan.FromSeconds(5), cancelled.Token); throw new Exception("cancellation ignored"); }
+        catch (OperationCanceledException) { Check(true, "cancelling the launch cancels the Xbox device request"); }
+    System.Text.Json.Nodes.JsonObject CachedDevice(double days) => new()
+    {
+        ["device_id"] = "{A}", ["ecc_private_blob_b64"] = "key", ["device_token"] = "token",
+        ["device_token_expiry"] = DateTimeOffset.UtcNow.AddDays(days).ToString("o"),
+    };
+    Check(XboxAuth.ReusableDeviceToken(CachedDevice(10), "{A}", "key").Token == "token", "a current Xbox device token is reused");
+    Check(XboxAuth.ReusableDeviceToken(CachedDevice(0.5), "{A}", "key").Token is null
+        && XboxAuth.ReusableDeviceToken(CachedDevice(10), "{B}", "key").Token is null
+        && XboxAuth.ReusableDeviceToken(CachedDevice(10), "{A}", "other").Token is null
+        && XboxAuth.ReusableDeviceToken([], "{A}", "key").Token is null, "an expiring, foreign or missing Xbox device token is not reused");
     string Dir(string name) => Path.Combine(root, name);
     string[] Attempts(string name) => File.ReadAllLines(Path.Combine(Dir(name), "attempts"));
     var progress = new Recorder();

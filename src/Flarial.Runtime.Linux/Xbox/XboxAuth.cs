@@ -208,14 +208,15 @@ internal sealed class XboxAuth : IXboxAuth
         if (IsComplete(cached, ReuseMargin)) return Session(cached, rt);
         try
         {
-            var (built, why) = await BuildDeviceJson(access, ct);
+            var (built, why) = await BuildDeviceJson(access, cached, ct);
             if (built is not null) return Session(built, rt);
             problem = why;
         }
         catch (Exception e) when (!ct.IsCancellationRequested)
         {
             Log("xbl chain failed: " + e.GetType().Name + " " + e.Message);
-            problem = "Could not reach Xbox Live. Check the internet connection and launch again.";
+            // Microsoft renewed the sign-in just before this, so the connection works
+            problem = "Xbox Live's sign-in servers are not responding. Launch again in a few minutes.";
         }
         // never replace a good file with partial data; a still-valid (>=60 s) cache is usable
         if (IsComplete(cached, MinTtl)) return Session(cached, rt);
@@ -300,7 +301,7 @@ internal sealed class XboxAuth : IXboxAuth
         return Convert.ToBase64String([.. ver, .. tsb, .. sig]);
     }
 
-    static async Task<JsonObject?> Post(ECDsa key, string url, JsonObject body, List<string> failures, CancellationToken ct)
+    static async Task<JsonObject?> Post(ECDsa key, string url, JsonObject body, List<string> failures, CancellationToken ct, HttpClient? http = null, TimeSpan? timeout = null)
     {
         var bytes = Encoding.UTF8.GetBytes(body.ToJsonString());
         using var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = new ByteArrayContent(bytes) };
@@ -309,8 +310,8 @@ internal sealed class XboxAuth : IXboxAuth
         req.Headers.TryAddWithoutValidation("x-xbl-contract-version", "1");
         req.Headers.TryAddWithoutValidation("Signature", SignHeader(key, new Uri(url).AbsolutePath, bytes));
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(TimeSpan.FromSeconds(15));
-        using var res = await Download.Http.SendAsync(req, cts.Token);
+        cts.CancelAfter(timeout ?? TimeSpan.FromSeconds(15));
+        using var res = await (http ?? Download.Http).SendAsync(req, cts.Token);
         var text = await res.Content.ReadAsStringAsync(cts.Token);
         if (!res.IsSuccessStatusCode)
         {
@@ -325,7 +326,35 @@ internal sealed class XboxAuth : IXboxAuth
         return JsonNode.Parse(text)?.AsObject();
     }
 
-    static async Task<(JsonObject? Built, string? Problem)> BuildDeviceJson(string access, CancellationToken ct)
+    /// <summary>The cached device token (valid for two weeks) if it belongs to this device key and outlives a day's session.</summary>
+    internal static (string? Token, string? Expiry) ReusableDeviceToken(JsonObject cached, string deviceId, string keyBlob) =>
+        Str(cached["device_id"]) == deviceId && Str(cached["ecc_private_blob_b64"]) == keyBlob
+        && Str(cached["device_token"]) is { Length: > 0 } token
+        && ParseExpiry(cached["device_token_expiry"]) is { } expiry && expiry > DateTimeOffset.UtcNow.AddDays(1)
+            ? (token, Str(cached["device_token_expiry"])) : (null, null);
+
+    sealed class RefusedException(string failure) : Exception(failure);
+
+    /// <summary>Null (with the refusal in failures) if every server refused the request; throws if any of them could not answer.</summary>
+    static async Task<JsonObject?> RequestDeviceToken(ECDsa key, JsonObject body, List<string> failures, CancellationToken ct)
+    {
+        try
+        {
+            return await DeviceAuth.RequestAsync(async (http, token) =>
+            {
+                List<string> refused = [];
+                return await Post(key, "https://device.auth.xboxlive.com/device/authenticate", body, refused, token, http, DeviceAuth.AttemptTimeout)
+                    ?? throw new RefusedException(refused.FirstOrDefault() ?? "device.auth.xboxlive.com sent no token");
+            }, ct);
+        }
+        catch (AggregateException e) when (e.InnerExceptions.All(x => x is RefusedException && x.Message.Contains(" HTTP 4")))
+        {
+            failures.AddRange(e.InnerExceptions.Select(x => x.Message).Distinct());
+            return null;
+        }
+    }
+
+    static async Task<(JsonObject? Built, string? Problem)> BuildDeviceJson(string access, JsonObject cached, CancellationToken ct)
     {
         List<string> failures = [];
         Directory.CreateDirectory(Paths.PreauthDir);
@@ -335,12 +364,19 @@ internal sealed class XboxAuth : IXboxAuth
         static string B64(byte[] b) => Convert.ToBase64String(b);
         JsonObject Proof() => new() { ["alg"] = "ES256", ["crv"] = "P-256", ["kty"] = "EC", ["use"] = "sig", ["x"] = B64(p.Q.X!), ["y"] = B64(p.Q.Y!) };
 
-        var dev = await Post(key, "https://device.auth.xboxlive.com/device/authenticate", new()
+        // BCRYPT_ECCPRIVATE_BLOB: magic 'ECS2' LE | 32 LE | X | Y | d (big-endian)
+        var blob = B64([0x45, 0x43, 0x53, 0x32, 32, 0, 0, 0, .. p.Q.X!, .. p.Q.Y!, .. p.D!]);
+
+        var (deviceToken, deviceExpiry) = ReusableDeviceToken(cached, deviceId, blob);
+        if (deviceToken is null)
         {
-            ["RelyingParty"] = "http://auth.xboxlive.com", ["TokenType"] = "JWT",
-            ["Properties"] = new JsonObject { ["AuthMethod"] = "ProofOfPossession", ["Id"] = deviceId, ["DeviceType"] = "Win32", ["Version"] = "10.0.22631", ["ProofKey"] = Proof() },
-        }, failures, ct);
-        var deviceToken = dev?["Token"]?.GetValue<string>();
+            var dev = await RequestDeviceToken(key, new()
+            {
+                ["RelyingParty"] = "http://auth.xboxlive.com", ["TokenType"] = "JWT",
+                ["Properties"] = new JsonObject { ["AuthMethod"] = "ProofOfPossession", ["Id"] = deviceId, ["DeviceType"] = "Win32", ["Version"] = "10.0.22631", ["ProofKey"] = Proof() },
+            }, failures, ct);
+            (deviceToken, deviceExpiry) = (Str(dev?["Token"]), Str(dev?["NotAfter"]));
+        }
         if (deviceToken is null) return (null, Explain(failures, ["device_token"]));
 
         var user = await Post(key, "https://user.auth.xboxlive.com/user/authenticate", new()
@@ -390,17 +426,13 @@ internal sealed class XboxAuth : IXboxAuth
         var lic = await Authorize(licRp, optional: true); // not required: its refusal is not why a sign-in failed
 
         string? Claim(string n) => claims?[n]?.GetValue<string>();
-        // BCRYPT_ECCPRIVATE_BLOB: magic 'ECS2' LE | 32 LE | X | Y | d (big-endian)
-        var blob = new List<byte> { 0x45, 0x43, 0x53, 0x32, 32, 0, 0, 0 };
-        blob.AddRange(p.Q.X!); blob.AddRange(p.Q.Y!); blob.AddRange(p.D!);
-
         var o = new JsonObject
         {
             ["_account_epoch"] = File.Exists(EpochPath) ? File.ReadAllText(EpochPath).Trim() : "legacy",
             ["device_id"] = deviceId,
-            ["ecc_private_blob_b64"] = B64([.. blob]),
+            ["ecc_private_blob_b64"] = blob,
             ["device_token"] = deviceToken,
-            ["device_token_expiry"] = Exp(dev),
+            ["device_token_expiry"] = deviceExpiry,
             ["user_token"] = userToken,
             ["user_token_expiry"] = Exp(user),
             ["xbl_token"] = Tok(xbl),
