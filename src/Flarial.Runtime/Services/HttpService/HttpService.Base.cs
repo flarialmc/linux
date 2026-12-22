@@ -6,18 +6,18 @@ namespace Flarial.Runtime.Services;
 
 static partial class HttpService
 {
-    static readonly HttpClient s_client = new(new HttpClientHandler
+    static readonly HttpClient s_client = new(new ReconnectingHandler(new()
     {
         AllowAutoRedirect = true,
         AutomaticDecompression = DecompressionMethods.All
-    }, true);
+    }), true);
 
     // The beta contract requires redirects to be rejected, so this client never follows them.
-    static readonly HttpClient s_directClient = new(new HttpClientHandler
+    static readonly HttpClient s_directClient = new(new ReconnectingHandler(new()
     {
         AllowAutoRedirect = false,
         AutomaticDecompression = DecompressionMethods.All
-    }, true);
+    }), true);
 
     static readonly int s_length = Environment.SystemPageSize;
 }

@@ -1,11 +1,16 @@
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Flarial.Runtime.Linux;
 using Flarial.Runtime.Linux.Engine;
+using Flarial.Runtime.Linux.Injection;
 using Flarial.Runtime.Linux.Launch;
 using Flarial.Runtime.Linux.Xbox;
 using Flarial.Runtime.Linux.Xodus;
+using Flarial.Runtime.Services;
 
 [assembly: System.Runtime.Versioning.SupportedOSPlatform("linux")]
 
@@ -20,6 +25,57 @@ static async Task<string> Failure(Task operation)
     try { await operation; }
     catch (Exception e) when (e is IOException or InvalidOperationException) { return e.Message; }
     throw new Exception("Expected failure");
+}
+
+// A server that accepts connections but answers no TLS handshake until <silent> connections were made.
+static async Task CheckReconnectAsync(CancellationToken stop)
+{
+    using var key = RSA.Create(2048);
+    using var created = new CertificateRequest("CN=127.0.0.1", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+        .CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+    using var certificate = X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pkcs12), null);
+
+    foreach (var silent in new[] { 2, int.MaxValue })
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var accepted = 0;
+        var clients = new List<TcpClient>();
+        using var done = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        var serving = Task.Run(async () =>
+        {
+            while (true)
+            {
+                var client = await listener.AcceptTcpClientAsync(done.Token);
+                clients.Add(client);
+                if (++accepted <= silent) continue;
+                var stream = new SslStream(client.GetStream());
+                await stream.AuthenticateAsServerAsync(certificate);
+                using var reader = new StreamReader(stream, leaveOpen: true);
+                while (await reader.ReadLineAsync(done.Token) is { Length: > 0 }) { }
+                await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray(), done.Token);
+            }
+        });
+        using var http = new HttpClient(new ReconnectingHandler(new()
+        {
+            SslOptions = new() { RemoteCertificateValidationCallback = (_, _, _, _) => true }
+        }, TimeSpan.FromMilliseconds(400)));
+        var send = http.PostAsync("https://" + listener.LocalEndpoint, new StringContent("body"), stop).WaitAsync(TimeSpan.FromSeconds(10), stop);
+        if (silent == 2)
+        {
+            using var response = await send;
+            Check(await response.Content.ReadAsStringAsync(stop) == "ok" && accepted == 3, "an unanswered TLS handshake is retried on a new connection");
+        }
+        else
+        {
+            try { await send; throw new Exception("silent server reported success"); }
+            catch (OperationCanceledException) { }
+            Check(accepted == 5, "a server that never answers fails after a bounded number of connections");
+        }
+        done.Cancel();
+        try { await serving; } catch (OperationCanceledException) { }
+        clients.ForEach(client => client.Dispose());
+    }
 }
 
 var root = Directory.CreateTempSubdirectory("flarial-runtime-").FullName;
@@ -218,6 +274,11 @@ try
         await Download.FileAsync(host + "/" + route, path, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", ct: stop.Token);
         Check(File.ReadAllText(path) == "abc" && !File.Exists(path + ".part"), "verified resume with prefix " + prefix);
     }
+    await CheckReconnectAsync(stop.Token);
+    bool Ready(string mode, bool seen, double? seconds) => InjectorCore.WindowIsReady(mode, seen, seconds is { } age ? TimeSpan.FromSeconds(age) : null);
+    Check(!Ready("menu", false, null) && !Ready("menu", false, 3), "a new window alone does not start the injection");
+    Check(Ready("menu", false, 31) && !Ready("menu", true, 31), "the window is only the signal when the game never creates its menu lock");
+    Check(Ready("swapchain", true, 0) && !Ready("swapchain", false, null), "the swapchain setting injects as soon as the window exists");
     Directory.CreateDirectory(Dir("new-engine"));
     File.WriteAllText(Dir("new-engine/ready"), "ready");
     Directory.CreateSymbolicLink(Dir("linked-engine"), Dir("fallback"));

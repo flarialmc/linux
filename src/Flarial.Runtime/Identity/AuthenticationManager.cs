@@ -144,11 +144,13 @@ static class AuthenticationManager
 
         using var response = await HttpService.PostAsync(TokenUri, content);
 
-        if (!response.IsSuccessStatusCode)
+        // Only a refused token ends the session; an outage or a rate limit must not sign the user out.
+        if (response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized)
         {
             _ = AccountManager.LogoutAsync();
             return null;
         }
+        response.EnsureSuccessStatusCode();
 
         if (await ParseTokensAsync(response) is not { } tuple)
             return null;
