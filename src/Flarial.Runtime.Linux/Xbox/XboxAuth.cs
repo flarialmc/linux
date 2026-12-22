@@ -35,6 +35,8 @@ internal sealed class XboxAuth : IXboxAuth
     static string IdPath => Path.Combine(Paths.PreauthDir, "device-id.txt");
     static string EpochPath => Path.Combine(Paths.PreauthDir, ".account-epoch");
     static string ProblemPath => Path.Combine(Paths.PreauthDir, "last-problem.txt");
+    // held while sign-in or sign-out changes token.json, and while a refusal checks the token is unchanged before retiring files
+    static readonly Lock TokenGate = new();
 
     public bool HasToken => Json.Field(Paths.MsaToken, "refresh_token") is { Length: > 0 };
 
@@ -62,8 +64,11 @@ internal sealed class XboxAuth : IXboxAuth
     static async Task<JsonObject> PostForm(string url, Dictionary<string, string> form, CancellationToken ct)
     {
         using var res = await Download.Http.PostAsync(url, new FormUrlEncodedContent(form), ct);
-        return JsonNode.Parse(await res.Content.ReadAsStringAsync(ct))?.AsObject() ?? new();
+        // a body that is not a JSON object (including a literal null) is no answer, never a refusal
+        return JsonNode.Parse(await res.Content.ReadAsStringAsync(ct))?.AsObject() ?? throw new JsonException("Microsoft's sign-in service sent an unexpected answer.");
     }
+
+    static string? Str(JsonNode? n) => n is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
 
     static int Num(JsonNode? n, int def) { try { return n is null ? def : (int)n.GetValue<JsonElement>().GetDouble(); } catch { return def; } }
 
@@ -91,9 +96,12 @@ internal sealed class XboxAuth : IXboxAuth
             if (e is not null) { Log("device code failed: " + e); return false; }
             if (t["refresh_token"]?.GetValue<string>() is { Length: > 0 } rt)
             {
-                // a new sign-in (possibly another account) must never reuse the previous account's cached session
-                if (!Retire(Paths.DeviceJson)) { Log("could not remove the previous Xbox Live session (device.json)"); return false; }
-                SaveToken(rt); SetProblem(null); return true;
+                lock (TokenGate)
+                {
+                    // a new sign-in (possibly another account) must never reuse the previous account's cached session
+                    if (!Retire(Paths.DeviceJson)) { Log("could not remove the previous Xbox Live session (device.json)"); return false; }
+                    SaveToken(rt); SetProblem(null); return true;
+                }
             }
         }
         return false;
@@ -113,7 +121,8 @@ internal sealed class XboxAuth : IXboxAuth
 
     public Task SignOutAsync()
     {
-        foreach (var f in new[] { Paths.MsaToken, Paths.DeviceJson, ProblemPath }) try { File.Delete(f); } catch { }
+        lock (TokenGate)
+            foreach (var f in new[] { Paths.MsaToken, Paths.DeviceJson, ProblemPath }) try { File.Delete(f); } catch { }
         return Task.CompletedTask;
     }
 
@@ -134,25 +143,28 @@ internal sealed class XboxAuth : IXboxAuth
         try
         {
             var t = await PostForm(TokenUrl, new() { ["client_id"] = ClientId, ["scope"] = Scope, ["grant_type"] = "refresh_token", ["refresh_token"] = rt }, ct);
-            if (t["refresh_token"]?.GetValue<string>() is { Length: > 0 } fresh) { rt = fresh; SaveToken(fresh); access = t["access_token"]?.GetValue<string>(); }
+            if (Str(t["refresh_token"]) is { Length: > 0 } fresh) { rt = fresh; SaveToken(fresh); access = Str(t["access_token"]); }
             else
             {
                 // only a known OAuth error code is repeated to the user; anything else in the response is not
-                var error = t["error"] is JsonValue v && v.TryGetValue<string>(out var s) && OAuthErrors.Contains(s) ? s : null;
+                var error = Str(t["error"]) is { } s && OAuthErrors.Contains(s) ? s : null;
                 Log("msa refresh rejected: " + (error ?? "unrecognized response"));
                 if (error == "invalid_grant")
                 {
                     // revoked or expired for good (password change, signed out everywhere, long inactivity): retrying can never work.
                     // Its cached session goes too and is never used now, so the next sign-in (maybe another account) cannot pick it up.
                     problem = "Microsoft no longer accepts the saved Xbox Live sign-in (it was revoked or has expired)." + SignInAgain;
-                    // a sign-in made while this request ran replaced the token: it was not refused, so leave it
-                    if (Json.Field(Paths.MsaToken, "refresh_token") != rt) return new(false, null, null, null, problem);
-                    if (!(Retire(Paths.MsaToken) & Retire(Paths.DeviceJson)))
+                    lock (TokenGate)
                     {
-                        Log("could not remove the refused sign-in (token.json or device.json)");
-                        problem += " The launcher could not remove the old sign-in from its data folder: check that folder's permissions.";
+                        // a sign-in made while this request ran replaced the token: it was not refused, so leave it
+                        if (Json.Field(Paths.MsaToken, "refresh_token") != rt) return new(false, null, null, null, problem);
+                        if (!(Retire(Paths.MsaToken) & Retire(Paths.DeviceJson)))
+                        {
+                            Log("could not remove the refused sign-in (token.json or device.json)");
+                            problem += " The launcher could not remove the old sign-in from its data folder: check that folder's permissions.";
+                        }
+                        SetProblem(problem);
                     }
-                    SetProblem(problem);
                     return new(false, null, null, null, problem);
                 }
                 else if (error is "server_error" or "temporarily_unavailable") { unanswered = true; problem = Unreachable; }
@@ -160,13 +172,18 @@ internal sealed class XboxAuth : IXboxAuth
                 {
                     // refused: its cached session must not come back online on a later launch that cannot reach Microsoft
                     problem = $"Microsoft did not renew the Xbox Live sign-in ({error ?? "no reason given"}).{SignOutAndIn}";
-                    // a sign-in made while this request ran replaced the token: this refusal is not about it, so leave its files
-                    if (Json.Field(Paths.MsaToken, "refresh_token") != rt) return new(false, null, null, null, problem);
-                    if (!Retire(Paths.DeviceJson))
+                    lock (TokenGate)
                     {
-                        Log("could not remove the refused session (device.json)");
-                        problem += " The launcher could not remove the old sign-in from its data folder: check that folder's permissions.";
+                        // a sign-in made while this request ran replaced the token: this refusal is not about it, so leave its files
+                        if (Json.Field(Paths.MsaToken, "refresh_token") != rt) return new(false, null, null, null, problem);
+                        if (!Retire(Paths.DeviceJson))
+                        {
+                            Log("could not remove the refused session (device.json)");
+                            problem += " The launcher could not remove the old sign-in from its data folder: check that folder's permissions.";
+                        }
+                        SetProblem(problem);
                     }
+                    return new(false, null, rt, null, problem);
                 }
             }
         }
