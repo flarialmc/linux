@@ -344,6 +344,28 @@ try
     Check(!Settings.Diagnostics && Settings.CustomEnv == "" && Settings.RayTracing, "ignore malformed settings individually");
     File.WriteAllText(Paths.Settings, """{"inject_delay":2147483647,"inject_settle_ms":-1}""");
     Check(Settings.InjectDelaySeconds == 120 && Settings.InjectSettleMs == 0, "invalid timing settings fall back to safe defaults");
+    string Options(string user) => Path.Combine(Dir("Users"), user, "games", "com.mojang", "minecraftpe", "options.txt");
+    foreach (var user in new[] { "1", "Shared" })
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Options(user))!);
+        File.WriteAllText(Options(user), user + ":a\r\nkeyboard_type_0_key.jump:32\r\n");
+    }
+    GameContent.DataDirectoryOverride = root;
+    GameOptions.Protect();
+    File.WriteAllText(Options("1"), "1:a\r\nkeyboard_type");
+    File.WriteAllText(Options("Shared"), "");
+    GameOptions.Protect();
+    Check(new[] { "1", "Shared" }.All(user => File.ReadAllText(Options(user)) == user + ":a\r\nkeyboard_type_0_key.jump:32\r\n"), "a save cut off by a crash gets the last complete settings back");
+    File.WriteAllText(Options("1"), "1:b\r\n");
+    GameOptions.Protect();
+    Check(File.ReadAllText(Options("1")) == "1:b\r\n", "a complete save is kept, however much it changed");
+    File.WriteAllText(Options("1"), "1:");
+    GameOptions.Protect();
+    Check(File.ReadAllText(Options("1")) == "1:b\r\n", "the copy follows the newest complete save");
+    GameContent.DataDirectoryOverride = Path.Combine(Paths.Settings, "blocked");
+    GameOptions.Protect();
+    Check(!Directory.Exists(GameContent.DataDirectoryOverride), "an unusable data folder does not stop a launch");
+    GameContent.DataDirectoryOverride = null;
     var xprop = Dir("xprop");
     var pathBefore = Environment.GetEnvironmentVariable("PATH");
     Environment.SetEnvironmentVariable("PATH", root + ":" + pathBefore);
