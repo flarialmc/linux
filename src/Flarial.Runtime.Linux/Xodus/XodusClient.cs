@@ -16,9 +16,9 @@ namespace Flarial.Runtime.Linux.Xodus;
 /// <summary>Drives the downloaded xodus-cli (GPL-3.0, subprocess only; see NOTICE.txt). Behavior ported from BedrockOnLinux (MIT).</summary>
 internal sealed partial class XodusClient : IXodus
 {
-    const string Rev = "64d39eb87a56-p5";
+    const string Rev = "64d39eb87a56-p15";
     const string CliUrl = "https://github.com/Wyze3306/BedrockOnLinux/releases/download/xodus-" + Rev + "/xodus-cli-" + Rev + ".tar.gz";
-    const string CliSha = "bb507341bcd2eb56406e9aafab2a58978510b396df5d51a577bb0ba08560f8d8";
+    const string CliSha = "438a4b7189043b1a82a062ebd059fffedcc30741352ad8ddcb43ed1a03f5c42b";
     const string GdkLinksUrl = "https://raw.githubusercontent.com/MinecraftBedrockArchiver/GdkLinks/master/urls.json";
     const string PackageCache = ".xodus-streaming.msixvc";
     const string Exe = "Minecraft.Windows.exe";
