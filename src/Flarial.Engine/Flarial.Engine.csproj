@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>flarial-engine</AssemblyName>
+    <RootNamespace>Flarial.Engine</RootNamespace>
+    <PlatformTarget>x64</PlatformTarget>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <PublishTrimmed>true</PublishTrimmed>
+    <NoWarn>IL2026,IL2104</NoWarn>
+    <DebuggerSupport>false</DebuggerSupport>
+    <EventSourceSupport>false</EventSourceSupport>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Flarial.Runtime\Flarial.Runtime.csproj" />
+    <ProjectReference Include="..\Flarial.Runtime.Linux\Flarial.Runtime.Linux.csproj" />
+  </ItemGroup>
+
+</Project>

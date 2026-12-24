@@ -140,21 +140,22 @@ public sealed class LinuxGameService : IGameService
     }
 
     // ---- install
-    public async Task InstallAsync(VersionItem version, Action<int, bool> progress)
+    public Task InstallAsync(VersionItem version, Action<int, bool> progress) => InstallAsync(version, progress, CancellationToken.None);
+
+    internal async Task InstallAsync(VersionItem version, Action<int, bool> progress, CancellationToken ct)
     {
         if (!Operation.Wait(0)) throw new InvalidOperationException("Another game operation is in progress.");
         try
         {
             if (await Task.Run(Core.FindGamePid) is not null) throw new InvalidOperationException("Close Minecraft before installing a version.");
-            await InstallCoreAsync(version, progress);
+            await InstallCoreAsync(version, progress, ct);
         }
         finally { Operation.Release(); }
     }
 
-    async Task InstallCoreAsync(VersionItem version, Action<int, bool> progress)
+    async Task InstallCoreAsync(VersionItem version, Action<int, bool> progress, CancellationToken ct)
     {
         if (!Backend.Xodus.IsLoggedIn) throw new InvalidOperationException("Sign in to your Microsoft account in Settings > Accounts to download Minecraft.");
-        var ct = CancellationToken.None;
         var engine = Backend.Engine;
         var needProton = !engine.IsProtonReady; var needUmu = !engine.IsUmuReady; var needPrefix = !Backend.Prefix.IsReady;
 
@@ -227,14 +228,22 @@ public sealed class LinuxGameService : IGameService
             return "Minecraft could not start. Check that the staging directory is writable and has enough space.";
         return null;
     }
-    public uint? Launch()
+    // the injector starts a crashed game again without knowing about these
+    string? _link;
+    CancellationToken _launchCancelled;
+
+    public uint? Launch() => Launch(_link, _launchCancelled);
+
+    /// <param name="link">A minecraft:// link the game opens when it starts.</param>
+    internal uint? Launch(string? link, CancellationToken ct)
     {
         if (!Operation.Wait(0)) return null;
-        try { return LaunchSelected(); }
+        (_link, _launchCancelled) = (link, ct);
+        try { return LaunchSelected(link, ct); }
         finally { Operation.Release(); }
     }
 
-    uint? LaunchSelected()
+    uint? LaunchSelected(string? link, CancellationToken ct)
     {
         if (Core.FindGamePid() is { } running)
         {
@@ -253,7 +262,7 @@ public sealed class LinuxGameService : IGameService
             }
             var log = Path.Combine(Paths.Logs, "minecraft.log");
             var logStart = File.Exists(log) ? new FileInfo(log).Length : 0;
-            var pid = Core.LaunchAsync(dir, LaunchSettings.Current, CancellationToken.None).GetAwaiter().GetResult();
+            var pid = Core.LaunchAsync(dir, LaunchSettings.Current with { Link = link }, ct).GetAwaiter().GetResult();
             if (pid is { })
             {
                 LastLaunchUtc = DateTime.UtcNow;
@@ -264,6 +273,7 @@ public sealed class LinuxGameService : IGameService
             Raise();
             return pid;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception e)
         {
             try { File.AppendAllText(Path.Combine(Paths.Logs, "launcher.log"), $"{DateTime.Now:s} launch failed: {e}\n"); } catch { }

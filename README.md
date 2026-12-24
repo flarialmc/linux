@@ -86,6 +86,7 @@ Architecture:
 - `src/Flarial.Launcher`: Avalonia UI and view models, ported 1:1 from [flarialmc/Flarial.Launcher](https://github.com/flarialmc/Flarial.Launcher)
 - `src/Flarial.Runtime`: cross-platform backend (HTTP, OAuth, DLL download, version registry, settings) that talks to the OS only through `Platform/Platform.cs`
 - `src/Flarial.Runtime.Linux`: Linux backend, modules `Xodus`, `Xbox`, `Engine`, `Prefix`, `Launch`, `Injection`, `Update`; native helpers in `Native/` (`injector.c` (loads the DLLs and delivers the account payload), `flarial_vault.cpp`, `flarial_bcrypt_shim.cpp`, see `docs/wine-bcrypt-oaep.md`)
+- `src/Flarial.Engine`: this backend without a UI, for the V3 launcher ([flarialmc/launcher](https://github.com/flarialmc/launcher)), which talks to it with JSON lines over stdin and stdout. `Program.cs` describes the messages
 - `src/Flarial.Runtime.Windows`: original Windows sources, synced with upstream and not built (its `FlarialClient.Loader` has the Linux twin in `src/Flarial.Runtime/Core/FlarialClient/FlarialClient.Loader.cs`)
 
 ## Building from source

@@ -47,4 +47,5 @@ for v in CONFIG_HOME CACHE_HOME DATA_HOME STATE_HOME; do
   unset "$r"
 done
 unset FLARIAL_REAL_HOME
-exec python3 "$FLARIAL_UMU_RUN" "$target"
+link="${FLARIAL_GAME_LINK:-}"; unset FLARIAL_GAME_LINK
+exec python3 "$FLARIAL_UMU_RUN" "$target" ${link:+"$link"}
