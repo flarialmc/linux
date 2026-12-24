@@ -25,7 +25,7 @@ namespace Flarial.Runtime.Linux
     /// </summary>
     internal sealed record XboxSession(bool Online, string? DeviceJsonPath, string? RefreshToken, string? Gamertag, string? Problem = null);
 
-    internal sealed record LaunchSettings(string CustomEnv, bool RayTracing, bool Diagnostics)
+    internal sealed record LaunchSettings(string CustomEnv, bool RayTracing, bool Diagnostics, string? Link = null)
     {
         public static LaunchSettings Current => new(Settings.CustomEnv, Settings.RayTracing, Settings.Diagnostics);
     }
