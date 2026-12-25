@@ -214,6 +214,7 @@ sealed class LauncherCore(IEngine engine, IXodus xodus, IPrefix prefix, IXboxAut
             ["VKD3D_DEBUG"] = "info",
             ["VKD3D_SHADER_CACHE_PATH"] = Paths.GraphicsCache,
             ["DXVK_SHADER_CACHE_PATH"] = Paths.GraphicsCache,
+            ["DXVK_LOG_LEVEL"] = "info", // names each GPU DXVK turns down and why (LinuxInjector.GpuRefusal); Proton silences it otherwise
             ["WINEDLLOVERRIDES"] = overrides,
             ["MICROSOFT_WINDOWSAPPRUNTIME_BOOTSTRAP_INITIALIZE_SHOWUI"] = "0",
             ["MICROSOFT_WINDOWSAPPRUNTIME_BOOTSTRAP_INITIALIZE_FAILFAST"] = "0",
@@ -230,6 +231,7 @@ sealed class LauncherCore(IEngine engine, IXodus xodus, IPrefix prefix, IXboxAut
         if (xauth is { }) env["XAUTHORITY"] = xauth;
         if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY"))) env["WINE_DISABLE_VULKAN_OPWR"] = "1";
         env["WINEGDK_PREAUTH_DEVICE"] = session.Online && session.DeviceJsonPath is { } dj ? "Z:" + dj.Replace('/', '\\') : null;
+        if (s.WineD3D) env["PROTON_USE_WINED3D"] = "1";
         if (s.Diagnostics)
         {
             env["PROTON_LOG"] = "1";
@@ -238,6 +240,7 @@ sealed class LauncherCore(IEngine engine, IXodus xodus, IPrefix prefix, IXboxAut
         }
         foreach (var kv in s.CustomEnv.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
             if (kv.IndexOf('=') is > 0 and var i) env[kv[..i]] = kv[(i + 1)..];
+        LaunchLog.ProtonLog = env.GetValueOrDefault("PROTON_LOG") is { } on and not ("" or "0") ? Path.Combine(env.GetValueOrDefault("PROTON_LOG_DIR") ?? Paths.Home, "steam-default.log") : null;
         return env;
     }
 
