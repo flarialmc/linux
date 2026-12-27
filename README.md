@@ -69,6 +69,7 @@ Logs are in `~/.local/share/Flarial/Linux/logs`: `launcher.log`, `launch.log` (l
 
 - **"Device group is full"**: your Microsoft account has reached its device limit. Remove a device at <https://account.microsoft.com/devices/content> and try again.
 - **Game does not start or crashes at the graphics stage**: check that Vulkan works (`vulkaninfo`), that your driver is current, and read `minecraft.log`.
+- **"Minecraft's Vulkan renderer cannot use this GPU"**: the Vulkan driver lacks something DXVK requires, as on ChromeOS (Crostini), and the launcher restarted Minecraft on WineD3D (OpenGL). It tries Vulkan again each time the launcher is opened. To always start with OpenGL, put `{"custom_env": "PROTON_USE_WINED3D=1"}` in `settings.json`; `PROTON_USE_WINED3D=0` never uses it.
 - **First launch takes a long time**: expected, see above. Do not close the launcher while it is installing.
 - **Game refuses to launch with a license error**: the account must own Minecraft for Windows, and a license check happens on every launch, so you need to be online.
 - **Clicking Microsoft "Sign in" opens no window**: `xodus.log` shows `libwebkit2gtk-4.1.so.0: cannot open shared object file`. KDE Plasma and other Qt desktops often lack WebKitGTK. The launcher's setup dialog now lists it; otherwise install `webkit2gtk-4.1` (Arch/CachyOS), `libwebkit2gtk-4.1-0` (Debian/Ubuntu), `webkit2gtk4.1` (Fedora) or `libwebkit2gtk-4_1-0` (openSUSE).

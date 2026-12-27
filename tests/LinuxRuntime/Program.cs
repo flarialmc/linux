@@ -366,6 +366,16 @@ try
     GameOptions.Protect();
     Check(!Directory.Exists(GameContent.DataDirectoryOverride), "an unusable data folder does not stop a launch");
     GameContent.DataDirectoryOverride = null;
+    const string venus = """
+        info:  Found device: Virtio-GPU Venus (Intel(R) UHD Graphics (JSL)) (venus 25.0.7)
+        info:    Skipping: Device does not support required feature 'khrLoadStoreOpNone' (extension: VK_KHR_load_store_op_none)
+        info:  Found device: llvmpipe (LLVM 15.0.6, 128 bits) (llvmpipe 0.0.1)
+        info:    Skipping: Software driver
+
+        """;
+    Check(LinuxInjector.GpuRefusal(venus + "warn:  DXVK: No adapters found. Please check your device filter settings\n") ==
+        "Virtio-GPU Venus (Intel(R) UHD Graphics (JSL)) (venus 25.0.7): Device does not support required feature 'khrLoadStoreOpNone' (extension: VK_KHR_load_store_op_none)", "name the GPU DXVK turned down and why");
+    Check(LinuxInjector.GpuRefusal(venus) is null, "a skipped GPU beside a usable one is no refusal");
     var xprop = Dir("xprop");
     var pathBefore = Environment.GetEnvironmentVariable("PATH");
     Environment.SetEnvironmentVariable("PATH", root + ":" + pathBefore);
