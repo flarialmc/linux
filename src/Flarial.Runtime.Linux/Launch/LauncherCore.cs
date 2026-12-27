@@ -60,6 +60,7 @@ sealed class LauncherCore(IEngine engine, IXodus xodus, IPrefix prefix, IXboxAut
             await KillAsync(ct);
             LaunchLog.Phase(ProcScan.PrefixPids().Count is var left and > 0 ? $"stale cleanup incomplete: {left} process(es) remain" : "stale cleanup done");
         }
+        if (FindGamePid() is null) GameOptions.Protect();
         LastXboxProblem = null;
         await xodus.EnsureInstalledAsync(null, ct);
         ReadyGate.Start();
