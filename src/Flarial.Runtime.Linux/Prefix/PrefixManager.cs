@@ -28,6 +28,14 @@ internal sealed class PrefixManager(IEngine engine) : IPrefix
         ("c10640da818033598d67a5548b124ee810da153c716614f41cd43c10c0c9c344", 0xEB32), // native21, native22
         ("594ed109e3a4d88c89543564c03daee43d61dcf0d96bc305795fd7ede11ca2bc", 0xEA52), // native31
     ];
+    // d3d12core.dll (vkd3d-proton): two "mov [dirty_mask], r11" become "or", so binding one descriptor heap keeps the other's pending bind.
+    // Without it Flarial's menu and HUD stay invisible on Intel GPUs (docs/vkd3d-descriptor-heap-patch.md).
+    static readonly byte[] HeapOrig = [0x4C, 0x89, 0x9B, 0x78, 0x14, 0x00, 0x00, 0x4C, 0x89, 0x9B, 0xB0, 0x1E, 0x00, 0x00];
+    static readonly byte[] HeapPatch = [0x4C, 0x09, 0x9B, 0x78, 0x14, 0x00, 0x00, 0x4C, 0x09, 0x9B, 0xB0, 0x1E, 0x00, 0x00];
+    static readonly (string Sha, int Offset)[] HeapBuilds =
+    [
+        ("fb087ac16045927ffe2003ef210925b53d701add127927957fc0e8647c89b8aa", 0xB32CA), // native31
+    ];
 
     static readonly (string Name, string Sha)[] GdkDeps =
     [
@@ -132,7 +140,7 @@ internal sealed class PrefixManager(IEngine engine) : IPrefix
         Paths.Ensure();
         await engine.EnsureProtonAsync(null, ct);
         await engine.EnsureUmuAsync(null, ct);
-        PatchEngineXgameruntime();
+        PatchEngineDlls();
         if (IsReady) { progress?.Report(1); return; }
         Directory.CreateDirectory(Pfx);
 
@@ -207,7 +215,7 @@ internal sealed class PrefixManager(IEngine engine) : IPrefix
     /// <summary>Engine changed: re-copy its builtin DLLs over the prefix's (saves live elsewhere and are untouched).</summary>
     void RefreshEngineDlls()
     {
-        PatchEngineXgameruntime();
+        PatchEngineDlls();
         foreach (var (arch, dst) in new[] { ("x86_64-windows", "system32"), ("i386-windows", "syswow64") })
         {
             var to = Path.Combine(Pfx, "drive_c", "windows", dst);
@@ -217,59 +225,71 @@ internal sealed class PrefixManager(IEngine engine) : IPrefix
         }
     }
 
-    void PatchEngineXgameruntime()
+    void PatchEngineDlls()
+    {
+        PatchEngineDll("xgameruntime", Path.Combine("x86_64-windows", "xgameruntime.dll"), PatchXgameruntime);
+        // Proton copies this one into the prefix on every launch
+        PatchEngineDll("d3d12core", Path.Combine("vkd3d-proton", "x86_64-windows", "d3d12core.dll"), PatchD3D12Core);
+    }
+
+    void PatchEngineDll(string name, string file, Func<string, bool> patch)
     {
         try
         {
             var protonDir = new DirectoryInfo(engine.ProtonDir).ResolveLinkTarget(true)?.FullName ?? engine.ProtonDir;
-            PatchXgameruntime(Path.Combine(protonDir, "files", "lib", "wine", "x86_64-windows", "xgameruntime.dll"));
+            patch(Path.Combine(protonDir, "files", "lib", "wine", file));
         }
         catch (Exception e)
         {
-            LaunchLog.Phase($"xgameruntime patch: failed {e.Message}");
+            LaunchLog.Phase($"{name} patch: failed {e.Message}");
         }
     }
 
-    internal static void PatchXgameruntime(string target)
+    internal static bool PatchXgameruntime(string target) => PatchDll("xgameruntime", target, XgrOrig, XgrPatch, XgrBuilds);
+    internal static bool PatchD3D12Core(string target) => PatchDll("d3d12core", target, HeapOrig, HeapPatch, HeapBuilds);
+
+    /// <summary>True when the DLL carries the patch afterwards.</summary>
+    static bool PatchDll(string name, string target, byte[] original, byte[] patched, (string Sha, int Offset)[] builds)
     {
-        if (!File.Exists(target)) return;
+        if (!File.Exists(target)) return false;
         target = new FileInfo(target).ResolveLinkTarget(true)?.FullName ?? target;
-        if (!File.Exists(target)) return;
+        if (!File.Exists(target)) return false;
         var bytes = File.ReadAllBytes(target);
         var sha = Convert.ToHexStringLower(SHA256.HashData(bytes));
-        foreach (var (buildSha, offset) in XgrBuilds)
+        foreach (var (buildSha, offset) in builds)
         {
-            if (bytes.Length < offset + XgrOrig.Length) continue;
-            var site = bytes.AsSpan(offset, XgrOrig.Length);
-            if (sha == buildSha && site.SequenceEqual(XgrOrig))
+            if (bytes.Length < offset + original.Length) continue;
+            var site = bytes.AsSpan(offset, original.Length);
+            if (sha == buildSha && site.SequenceEqual(original))
             {
-                XgrPatch.CopyTo(site);
+                patched.CopyTo(site);
                 var tmp = target + ".tmp-" + Guid.NewGuid().ToString("N");
                 try
                 {
                     File.WriteAllBytes(tmp, bytes);
                     File.Move(tmp, target, true);
-                    LaunchLog.Phase("xgameruntime patch: applied");
+                    LaunchLog.Phase($"{name} patch: applied");
                 }
                 finally
                 {
                     if (File.Exists(tmp)) File.Delete(tmp);
                 }
-                return;
+                return true;
             }
-            if (site.SequenceEqual(XgrPatch))
+            if (site.SequenceEqual(patched))
             {
                 // only this build patched by us: the unpatched bytes must hash to the known build
                 var orig = (byte[])bytes.Clone();
-                XgrOrig.CopyTo(orig.AsSpan(offset));
+                original.CopyTo(orig.AsSpan(offset));
                 if (Convert.ToHexStringLower(SHA256.HashData(orig)) == buildSha)
                 {
-                    LaunchLog.Phase("xgameruntime patch: already applied");
-                    return;
+                    LaunchLog.Phase($"{name} patch: already applied");
+                    return true;
                 }
             }
         }
-        LaunchLog.Phase($"xgameruntime patch: unknown hash {sha}");
+        LaunchLog.Phase($"{name} patch: unknown hash {sha}");
+        return false;
     }
 
     async Task ImportRegAsync(string reg, CancellationToken ct, bool quick = false)
