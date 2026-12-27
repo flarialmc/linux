@@ -37,7 +37,9 @@ static class EngineSelfTest
         Console.WriteLine("sha256 known-answer: " + ok);
         File.Delete(f);
         if (Environment.GetEnvironmentVariable("FLARIAL_TEST_XGR") is { } xgrPath)
-            Prefix.PrefixManager.PatchXgameruntime(xgrPath);
+            fail |= !Prefix.PrefixManager.PatchXgameruntime(xgrPath);
+        if (Environment.GetEnvironmentVariable("FLARIAL_TEST_D3D12CORE") is { } corePath)
+            fail |= !Prefix.PrefixManager.PatchD3D12Core(corePath);
         return fail || !ok ? 1 : 0;
     }
 }

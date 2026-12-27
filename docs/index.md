@@ -61,7 +61,7 @@ T=$(mktemp -d); XDG_DATA_HOME=$T HOME=$T Flarial.Launcher --selftest-<name>
 Available self-test targets:
 
 - `--selftest-dependencies`: Verifies host CLI dependencies and tools.
-- `--selftest-engine`: Validates engine range downloads, SHA-256 checksumming, and optional xgameruntime patching (`FLARIAL_TEST_XGR`).
+- `--selftest-engine`: Validates engine range downloads, SHA-256 checksumming, and optional xgameruntime (`FLARIAL_TEST_XGR`) and d3d12core (`FLARIAL_TEST_D3D12CORE`) patching.
 - `--selftest-xodus` downloads the pinned helper and fetches the release and preview lists. If the test directory has a signed-in account, it also starts and cancels a game download.
 - `--selftest-updater`: Validates archive signature verification, staging, atomic symlink swap, and automatic rollback using a mock local HTTP listener.
 - `--selftest-payload`: Validates JSON formatting and string boundary rules for client account payloads.
@@ -78,5 +78,6 @@ Additional automated integration test scripts:
 - [reference/README.md](reference/README.md): Upstream reference UI frame captures and pixel difference comparisons against Linux builds.
 - [ui-deviations.md](ui-deviations.md): Detailed record of all UI and configuration adjustments made relative to upstream Windows Flarial.Launcher.
 - [updates.md](updates.md): Self-updater architecture, cryptographic archive signing, GitHub Actions CI release workflow, and health verification.
+- [vkd3d-descriptor-heap-patch.md](vkd3d-descriptor-heap-patch.md): Binary patch for vkd3d-proton d3d12core.dll that makes Flarial's menu and HUD visible on Intel GPUs.
 - [wine-bcrypt-oaep.md](wine-bcrypt-oaep.md): Injected Wine bcrypt export hook providing RSA-OAEP encryption for client gateway communication.
 - [xgameruntime-cert-patch.md](xgameruntime-cert-patch.md): Binary patch for GDK-Proton xgameruntime.dll to prevent NULL pointer dereference crashes on the Play Servers screen.

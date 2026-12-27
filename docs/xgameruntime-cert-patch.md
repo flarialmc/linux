@@ -44,7 +44,7 @@ Wine loads this builtin from the engine directory rather than the Wine prefix's 
 <engine>/files/lib/wine/x86_64-windows/xgameruntime.dll
 ```
 
-`PrefixManager.PatchEngineXgameruntime()` patches this binary at the start of `EnsureSetupAsync` on every launch and inside `RefreshEngineDlls`.
+`PrefixManager.PatchEngineDlls()` patches this binary at the start of `EnsureSetupAsync` on every launch and inside `RefreshEngineDlls`.
 
 Symlinks are resolved before opening the file. An engine seeded from a BedrockOnLinux installation is patched in place, fixing the crash for BedrockOnLinux as well.
 
