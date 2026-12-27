@@ -14,6 +14,9 @@ static class LaunchLog
     /// <summary>Length of minecraft.log when this launch started: readiness is searched only after it.</summary>
     public static long GameLogOffset { get; set; } = -1;
 
+    /// <summary>Where Proton writes this launch's game output instead of minecraft.log (diagnostics), or null. Proton recreates the file for every launch.</summary>
+    public static string? ProtonLog { get; set; }
+
     static long s_beganTicks;
 
     public static void Begin(string what)

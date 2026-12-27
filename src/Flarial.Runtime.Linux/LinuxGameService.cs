@@ -16,6 +16,8 @@ public sealed class LinuxGameService : IGameService
     internal static readonly ILauncherCore Core = new LauncherCore(Backend.Engine, Backend.Xodus, Backend.Prefix, Backend.Xbox);
     internal static DateTime LastLaunchUtc;
     internal static LinuxGameService? Current;
+    /// <summary>DXVK turned down every GPU in this session: launch on WineD3D (Direct3D 11 over OpenGL) from then on.</summary>
+    internal static bool UseWineD3D;
     public LinuxGameService() => Current = this;
 
     public bool IsGamingServicesInstalled => true; // Windows-only concept
@@ -262,7 +264,7 @@ public sealed class LinuxGameService : IGameService
             }
             var log = Path.Combine(Paths.Logs, "minecraft.log");
             var logStart = File.Exists(log) ? new FileInfo(log).Length : 0;
-            var pid = Core.LaunchAsync(dir, LaunchSettings.Current with { Link = link }, ct).GetAwaiter().GetResult();
+            var pid = Core.LaunchAsync(dir, LaunchSettings.Current with { Link = link, WineD3D = UseWineD3D }, ct).GetAwaiter().GetResult();
             if (pid is { })
             {
                 LastLaunchUtc = DateTime.UtcNow;
